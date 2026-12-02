@@ -1,0 +1,709 @@
+//! The player the plugin's tools drive: a queue of tracks played one after another by a worker thread, with
+//! pause, next / previous, stop and ducking while Jarvis talks. A queue for «something» (radio) goes on by itself
+//! with tracks like the ones it played.
+//!
+//! Every `start` makes a new session with its own flags. An old session that is blocked in a network read cannot
+//! be joined without waiting for the read, so it is retired (`Queue::retired`) and left to finish on its own: it
+//! never starts another track.
+//!
+//! Requests to play are numbered (`begin`): a search is slow and runs on its own thread, so when it is done only
+//! the newest request, and one that no stop has overtaken, may start the music.
+
+use std::{
+    io,
+    panic::{self, AssertUnwindSafe},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU32, AtomicU64, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use crate::{
+    audio::{Flags, Outcome, Sink},
+    earcon::Earcon,
+    playback::play_track,
+    sc::{Client, Track},
+};
+
+/// Makes the output for a stream of `rate` Hz and `channels` channels; the flags are the session's own (the output
+/// publishes its process id there).
+pub type MakeSink = Arc<dyn Fn(u32, usize, Arc<Flags>) -> io::Result<Box<dyn Sink>> + Send + Sync>;
+
+/// Tells the room something the plugin cannot say in words (see `earcon`).
+pub type Notify = Arc<dyn Fn(Earcon) + Send + Sync>;
+
+/// The music under Jarvis is at this level, per mille: its voice comes quiet and the microphone hears the music
+/// through the speaker while Jarvis listens.
+pub const DUCK_LEVEL: u32 = 80;
+/// A conversation of Jarvis can be quiet for up to a minute (a long answer is being prepared); a missed end of it
+/// releases the music after this.
+const DUCK_HOLD: Duration = Duration::from_secs(120);
+/// Alice's turn is short; a missed end of it releases the music after this.
+const ALICE_HOLD: Duration = Duration::from_secs(30);
+/// The core polls a source it follows about once a second.
+const CORE_POLL_GAP: Duration = Duration::from_secs(3);
+/// Tracks that fail one after another before the queue is given up.
+const MAX_FAILS: u32 = 3;
+/// A radio queue asks for more when this few tracks are left after the one starting now.
+const REFILL_AT: usize = 2;
+/// A queue that ran out while more tracks were on their way waits for them this long.
+const FILL_WAIT: Duration = Duration::from_secs(8);
+/// A queue never grows past this (a radio left on all day).
+const MAX_QUEUE: usize = 500;
+
+/// Whether a queue goes on by itself, and from where.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Radio {
+    /// An album, a playlist, a list from a link: it ends where it ends.
+    Off,
+    /// A request for «something» by its name: the tracks like the first one come right after it, the rest of the
+    /// search after them, and then more like the last ones.
+    AfterFirst,
+    /// An artist's tracks: they play first, then tracks like the last ones.
+    AtEnd,
+}
+
+/// Where tracks are added to a queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Insert {
+    AfterCurrent,
+    End,
+}
+
+struct Queue {
+    tracks: Vec<Track>,
+    index: usize,
+    /// +1 / -1: `next` / `previous` asked, the worker moves on when its track has been stopped.
+    advance: i32,
+    error: Option<String>,
+    running: bool,
+    /// Ended by a stop or by a newer session. Its worker may be between two tracks when that happens, so the
+    /// per-track `Flags::stop` is not enough: this never goes back to false, and the worker checks it before every
+    /// track.
+    retired: bool,
+    /// The queue goes on by itself with tracks like the last ones.
+    radio: bool,
+    /// More tracks are on their way.
+    filling: bool,
+    /// The current track plays again and again («поставь на повтор»).
+    repeat: bool,
+}
+
+struct Session {
+    flags: Arc<Flags>,
+    queue: Mutex<Queue>,
+}
+
+/// What is playing, for the tool's answer and the panel.
+pub struct Status {
+    pub running: bool,
+    pub paused: bool,
+    pub name: String,
+    pub position_ms: u64,
+    pub duration_ms: u64,
+    pub index: usize,
+    pub total: usize,
+    pub error: Option<String>,
+    pub repeat: bool,
+}
+
+pub struct Player {
+    client: Client,
+    make_sink: MakeSink,
+    notify: Notify,
+    current: Mutex<Option<Arc<Session>>>,
+    /// Numbers the requests to play; a stop takes a number too, so it overtakes every search still on its way.
+    epoch: AtomicU64,
+    /// Requests that have not finished (searching or about to start).
+    pending: AtomicU32,
+    /// The plugin's own volume and the ducking, per mille; new sessions start from them.
+    volume: AtomicU32,
+    duck: AtomicU32,
+    duck_until: Mutex<Option<Instant>>,
+    alice_until: Mutex<Option<Instant>>,
+    /// When the core last asked for the state.
+    core_poll: Mutex<Option<Instant>>,
+    /// What the plugin's own quick phrase started last, and when: the core's request for the same music a moment
+    /// later (the model hears the phrase too) takes this session over instead of starting the track again.
+    quick: Mutex<Option<(String, Instant)>>,
+}
+
+/// A query as it is compared: lowercase letters and digits only.
+fn plain(query: &str) -> String {
+    query.to_lowercase().replace('ё', "е").chars().filter(|c| c.is_alphanumeric()).collect()
+}
+
+/// One request to play. Only the newest may start the music; it counts as pending until it is dropped.
+pub struct Ticket {
+    id: u64,
+    player: Arc<Player>,
+}
+
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        self.player.pending.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl Player {
+    pub fn new(client: Client, make_sink: MakeSink, notify: Notify) -> Arc<Self> {
+        let player = Arc::new(Self {
+            client,
+            make_sink,
+            notify,
+            current: Mutex::new(None),
+            epoch: AtomicU64::new(0),
+            pending: AtomicU32::new(0),
+            volume: AtomicU32::new(1000),
+            duck: AtomicU32::new(1000),
+            duck_until: Mutex::new(None),
+            alice_until: Mutex::new(None),
+            core_poll: Mutex::new(None),
+            quick: Mutex::new(None),
+        });
+        // Lets the music go back up when an end of conversation was missed.
+        let watch = Arc::downgrade(&player);
+        thread::spawn(move || {
+            while let Some(player) = watch.upgrade() {
+                player.release_stale_duck();
+                drop(player);
+                thread::sleep(Duration::from_secs(1));
+            }
+        });
+        player
+    }
+
+    pub fn client(&self) -> &Client {
+        &self.client
+    }
+
+    pub fn notify(&self, earcon: Earcon) {
+        (self.notify)(earcon);
+    }
+
+    fn session(&self) -> Option<Arc<Session>> {
+        self.current.lock().unwrap().clone()
+    }
+
+    /// Its own music is on (playing or paused) or a search for it is on its way.
+    pub fn busy(&self) -> bool {
+        self.pending.load(Ordering::Acquire) > 0 || self.session().is_some_and(|s| s.queue.lock().unwrap().running)
+    }
+
+    /// A new request to play: it overtakes every earlier one, whose searches will not start anything any more.
+    pub fn begin(self: &Arc<Self>) -> Ticket {
+        self.pending.fetch_add(1, Ordering::AcqRel);
+        let id = self.epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        Ticket { id, player: self.clone() }
+    }
+
+    /// Plays `tracks` from the first one; whatever played before is stopped. `None`, and nothing started, when a
+    /// newer request or a stop has come since `ticket` was taken; otherwise the number of the session.
+    pub fn start(&self, tracks: Vec<Track>, ticket: &Ticket, radio: Radio) -> Option<u64> {
+        // The check and the swap are one step: a request that begins after the check is the newer one and swaps
+        // after this one.
+        let mut current = self.current.lock().unwrap();
+        if self.epoch.load(Ordering::Acquire) != ticket.id {
+            return None;
+        }
+        if let Some(old) = current.take() {
+            retire(&old);
+        }
+        let flags = Flags::new();
+        flags.volume.store(self.volume.load(Ordering::Acquire), Ordering::Release);
+        flags.duck.store(self.duck.load(Ordering::Acquire), Ordering::Release);
+        let seed = tracks.first().cloned();
+        let fill_now = radio == Radio::AfterFirst && seed.is_some();
+        let queue = Queue { tracks, index: 0, advance: 0, error: None, running: true, retired: false, radio: radio != Radio::Off, filling: fill_now, repeat: false };
+        let session = Arc::new(Session { flags, queue: Mutex::new(queue) });
+        *current = Some(session.clone());
+        drop(current);
+        if let (true, Some(seed)) = (fill_now, seed) {
+            spawn_fill(&self.client, &session, seed, Insert::AfterCurrent);
+        }
+        let (client, make_sink, notify) = (self.client.clone(), self.make_sink.clone(), self.notify.clone());
+        thread::Builder::new()
+            .name("sc-player".into())
+            .spawn(move || run_queue(&client, &make_sink, &notify, &session))
+            .expect("the player thread");
+        Some(ticket.id)
+    }
+
+    /// Adds tracks after the ones queued (doubles left out); how many were added. `None` when nothing plays.
+    pub fn enqueue(&self, tracks: Vec<Track>) -> Option<usize> {
+        let s = self.session()?;
+        let mut q = s.queue.lock().unwrap();
+        if !q.running || q.retired {
+            return None;
+        }
+        Some(merge(&mut q, tracks, Insert::End))
+    }
+
+    /// The current track plays again and again (`true`) or the queue goes on (`false`); false if nothing plays.
+    pub fn set_repeat(&self, on: bool) -> bool {
+        let Some(s) = self.session() else { return false };
+        let mut q = s.queue.lock().unwrap();
+        if !q.running {
+            return false;
+        }
+        q.repeat = on;
+        true
+    }
+
+    /// The plugin's own quick phrase has just started music for `query`.
+    pub fn note_quick(&self, query: &str) {
+        *self.quick.lock().unwrap() = Some((plain(query), Instant::now()));
+    }
+
+    /// The music asked for `query` is what a quick phrase started less than `within` ago and it still plays: the
+    /// core's request is the same request, heard by the model. Answered once.
+    pub fn takes_over_quick(&self, query: &str, within: Duration) -> bool {
+        let mut quick = self.quick.lock().unwrap();
+        let asked = plain(query);
+        let same = quick.as_ref().is_some_and(|(started, at)| {
+            at.elapsed() < within && !asked.is_empty() && !started.is_empty() && (asked.contains(started.as_str()) || started.contains(asked.as_str()))
+        });
+        let playing = self.session().is_some_and(|s| {
+            let q = s.queue.lock().unwrap();
+            q.running && !q.retired
+        });
+        if same && playing {
+            *quick = None;
+            return true;
+        }
+        false
+    }
+
+    /// A search for music is on its way.
+    pub fn searching(&self) -> bool {
+        self.pending.load(Ordering::Acquire) > 0
+    }
+
+    /// The track playing (or paused, or the last one of an ended queue).
+    pub fn current_track(&self) -> Option<Track> {
+        let s = self.session()?;
+        let q = s.queue.lock().unwrap();
+        q.tracks.get(q.index).or_else(|| q.tracks.last()).cloned()
+    }
+
+    /// Up to `n` tracks after the current one.
+    pub fn upcoming(&self, n: usize) -> Vec<Track> {
+        let Some(s) = self.session() else { return Vec::new() };
+        let q = s.queue.lock().unwrap();
+        if !q.running {
+            return Vec::new();
+        }
+        q.tracks.iter().skip(q.index + 1).take(n).cloned().collect()
+    }
+
+    /// Stops the music and cancels the searches still on their way; false if there was neither.
+    pub fn stop(&self) -> bool {
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        let searching = self.pending.load(Ordering::Acquire) > 0;
+        let was_playing = self.current.lock().unwrap().take().is_some_and(|s| retire(&s));
+        was_playing || searching
+    }
+
+    pub fn pause(&self) -> bool {
+        let Some(s) = self.session().filter(|s| s.queue.lock().unwrap().running) else { return false };
+        s.flags.paused.store(true, Ordering::Release);
+        s.flags.cut_sink();
+        true
+    }
+
+    pub fn resume(&self) -> bool {
+        let Some(s) = self.session().filter(|s| s.queue.lock().unwrap().running) else { return false };
+        s.flags.paused.store(false, Ordering::Release);
+        true
+    }
+
+    /// Moves `by` tracks along the queue (+1 next, -1 previous); false if nothing plays.
+    pub fn skip(&self, by: i32) -> bool {
+        let Some(s) = self.session().filter(|s| s.queue.lock().unwrap().running) else { return false };
+        s.queue.lock().unwrap().advance = by;
+        s.flags.paused.store(false, Ordering::Release);
+        s.flags.stop.store(true, Ordering::Release);
+        s.flags.cut_sink();
+        true
+    }
+
+    /// A jump inside the track, to `ms` from its start.
+    pub fn seek(&self, ms: u64) -> bool {
+        let Some(s) = self.session().filter(|s| s.queue.lock().unwrap().running) else { return false };
+        s.flags.seek(ms);
+        true
+    }
+
+    pub fn position_ms(&self) -> u64 {
+        self.session().map_or(0, |s| s.flags.position_ms.load(Ordering::Acquire))
+    }
+
+    pub fn status(&self) -> Option<Status> {
+        let s = self.session()?;
+        let q = s.queue.lock().unwrap();
+        let track = q.tracks.get(q.index);
+        Some(Status {
+            running: q.running,
+            paused: s.flags.paused.load(Ordering::Acquire),
+            name: track.map(Track::name).unwrap_or_default(),
+            position_ms: s.flags.position_ms.load(Ordering::Acquire),
+            duration_ms: track.and_then(|t| t.duration).unwrap_or(0),
+            index: q.index,
+            total: q.tracks.len(),
+            error: q.error.clone(),
+            repeat: q.repeat,
+        })
+    }
+
+    /// The plugin's own volume, 0..=100 percent.
+    pub fn set_volume(&self, percent: u32) {
+        let per_mille = percent.min(100) * 10;
+        self.volume.store(per_mille, Ordering::Release);
+        if let Some(s) = self.session() {
+            s.flags.volume.store(per_mille, Ordering::Release);
+        }
+    }
+
+    /// Music down while Jarvis talks (`true`, repeated while the conversation goes on) and back up after it.
+    pub fn duck(&self, on: bool) {
+        *self.duck_until.lock().unwrap() = on.then(|| Instant::now() + DUCK_HOLD);
+        self.apply_duck();
+    }
+
+    /// Music down while Alice listens and answers, the way she lowers her own music, and back up after it.
+    pub fn duck_for_alice(&self, on: bool) {
+        *self.alice_until.lock().unwrap() = on.then(|| Instant::now() + ALICE_HOLD);
+        self.apply_duck();
+    }
+
+    /// The level from both: down while either of the two talks.
+    fn apply_duck(&self) {
+        let now = Instant::now();
+        let down = [&self.duck_until, &self.alice_until].iter().any(|until| until.lock().unwrap().is_some_and(|t| t > now));
+        let level = if down { DUCK_LEVEL } else { 1000 };
+        self.duck.store(level, Ordering::Release);
+        if let Some(s) = self.session() {
+            s.flags.duck.store(level, Ordering::Release);
+        }
+    }
+
+    fn release_stale_duck(&self) {
+        let now = Instant::now();
+        let mut stale = false;
+        for until in [&self.duck_until, &self.alice_until] {
+            let mut until = until.lock().unwrap();
+            if until.is_some_and(|t| now > t) {
+                *until = None;
+                stale = true;
+            }
+        }
+        if stale {
+            self.apply_duck();
+        }
+    }
+
+    /// The core asked for the state just now: it follows this music (it polls about once a second while it does),
+    /// so the pause button and Alice's mutual pause are its business.
+    pub fn note_core_poll(&self) {
+        *self.core_poll.lock().unwrap() = Some(Instant::now());
+    }
+
+    pub fn core_follows(&self) -> bool {
+        self.core_poll.lock().unwrap().is_some_and(|t| t.elapsed() < CORE_POLL_GAP)
+    }
+
+    /// Playing, paused, or nothing on.
+    pub fn playing_state(&self) -> Option<bool> {
+        let s = self.session()?;
+        let q = s.queue.lock().unwrap();
+        (q.running && !q.retired).then(|| !s.flags.paused.load(Ordering::Acquire))
+    }
+}
+
+/// Ends a session: its worker starts no other track and the output is cut. Whether it was still running.
+fn retire(session: &Session) -> bool {
+    let mut q = session.queue.lock().unwrap();
+    let was_running = q.running && !q.retired;
+    q.retired = true;
+    q.advance = 0;
+    drop(q);
+    session.flags.stop.store(true, Ordering::Release);
+    session.flags.cut_sink();
+    was_running
+}
+
+/// A title as it is compared for doubles: one song uploaded by several people is one song.
+fn title_key(track: &Track) -> String {
+    track.title.to_lowercase().replace('ё', "е").chars().filter(|c| c.is_alphanumeric()).collect()
+}
+
+/// Adds the tracks the queue does not have yet (the same id or the same title), after the current track or at the
+/// end; how many were added. Nothing to a queue that has ended.
+fn merge(queue: &mut Queue, tracks: Vec<Track>, at: Insert) -> usize {
+    if !queue.running || queue.retired {
+        return 0;
+    }
+    let mut position = match at {
+        Insert::AfterCurrent => (queue.index + 1).min(queue.tracks.len()),
+        Insert::End => queue.tracks.len(),
+    };
+    let mut added = 0;
+    for t in tracks {
+        if queue.tracks.len() >= MAX_QUEUE {
+            break;
+        }
+        let key = title_key(&t);
+        if queue.tracks.iter().any(|q| q.id == t.id || (!key.is_empty() && title_key(q) == key)) {
+            continue;
+        }
+        queue.tracks.insert(position, t);
+        position += 1;
+        added += 1;
+    }
+    added
+}
+
+/// Fetches the tracks like `seed` on a thread of its own and adds them to the session's queue.
+fn spawn_fill(client: &Client, session: &Arc<Session>, seed: Track, at: Insert) {
+    let (client, filled) = (client.clone(), session.clone());
+    let spawned = thread::Builder::new().name("sc-radio".into()).spawn(move || {
+        let found = client.related(&seed);
+        let mut q = filled.queue.lock().unwrap();
+        q.filling = false;
+        match found {
+            Ok(more) => {
+                let added = merge(&mut q, more, at);
+                eprintln!("player: like «{}»: +{added}, {} in the queue", seed.name(), q.tracks.len());
+                // Nothing new any more: the radio has gone round; the queue ends where it ends.
+                if added == 0 && at == Insert::End {
+                    q.radio = false;
+                }
+            }
+            Err(e) => eprintln!("player: like «{}»: {e}", seed.name()),
+        }
+    });
+    if let Err(e) = spawned {
+        session.queue.lock().unwrap().filling = false;
+        eprintln!("player: no thread for the radio: {e}");
+    }
+}
+
+fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
+    payload.downcast_ref::<&str>().map(|s| (*s).to_owned()).or_else(|| payload.downcast_ref::<String>().cloned()).unwrap_or_else(|| "unknown".to_owned())
+}
+
+fn run_queue(client: &Client, make_sink: &MakeSink, notify: &Notify, session: &Arc<Session>) {
+    let flags = &session.flags;
+    let open = |rate: u32, channels: usize| make_sink(rate, channels, flags.clone());
+    let mut fails = 0;
+    loop {
+        let track = {
+            let q = session.queue.lock().unwrap();
+            if q.retired {
+                break;
+            }
+            match q.tracks.get(q.index) {
+                Some(t) => t.clone(),
+                None => break,
+            }
+        };
+        eprintln!("player: {}", track.name());
+        // A bad stretch of a stream can break the decoder: that is one failed track, not the end of the plugin.
+        let outcome = panic::catch_unwind(AssertUnwindSafe(|| play_track(client, &track, flags, &open, 0)))
+            .unwrap_or_else(|payload| Outcome::Failed(format!("сбой декодера: {}", panic_text(payload.as_ref()))));
+        let mut q = session.queue.lock().unwrap();
+        // A stop or a newer request came while the track played, or while it was being opened or played out.
+        if q.retired {
+            break;
+        }
+        let asked = std::mem::take(&mut q.advance);
+        let step = match outcome {
+            Outcome::Finished => {
+                fails = 0;
+                match (asked, q.repeat) {
+                    (0, true) => 0,
+                    (0, false) => 1,
+                    (asked, _) => asked,
+                }
+            }
+            // A stop ends the queue; a `next` / `previous` is a stop with a direction.
+            Outcome::Stopped | Outcome::Seek(_) => {
+                if asked == 0 {
+                    break;
+                }
+                fails = 0;
+                asked
+            }
+            Outcome::Failed(e) => {
+                eprintln!("player: {}: {e}", track.name());
+                q.error = Some(e);
+                fails += 1;
+                if fails >= MAX_FAILS {
+                    // Nobody asked for this silence: it is said with a sound.
+                    notify(Earcon::Error);
+                    break;
+                }
+                if asked != 0 { asked } else { 1 }
+            }
+        };
+        let mut next = q.index as i64 + i64::from(step);
+        // The end of the queue while more tracks are on their way («дальше» right after the start): wait for them.
+        if next >= q.tracks.len() as i64 && q.filling {
+            drop(q);
+            let waited = Instant::now();
+            loop {
+                thread::sleep(Duration::from_millis(100));
+                let q = session.queue.lock().unwrap();
+                if !q.filling || q.retired || waited.elapsed() > FILL_WAIT {
+                    break;
+                }
+            }
+            q = session.queue.lock().unwrap();
+            if q.retired {
+                break;
+            }
+            next = q.index as i64 + i64::from(step);
+        }
+        if next < 0 {
+            q.index = 0;
+        } else if next as usize >= q.tracks.len() {
+            q.index = q.tracks.len();
+            break;
+        } else {
+            q.index = next as usize;
+        }
+        // A radio asks for more while a few tracks are still left.
+        if q.radio && !q.filling && q.tracks.len() - q.index <= REFILL_AT + 1 {
+            if let Some(last) = q.tracks.last().cloned() {
+                q.filling = true;
+                spawn_fill(client, session, last, Insert::End);
+            }
+        }
+        drop(q);
+        flags.stop.store(false, Ordering::Release);
+        flags.position_ms.store(0, Ordering::Release);
+    }
+    session.queue.lock().unwrap().running = false;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn player() -> Arc<Player> {
+        let make_sink: MakeSink = Arc::new(|_, _, _| Err(io::Error::other("no sink in tests")));
+        Player::new(Client::new(None, ""), make_sink, Arc::new(|_| {}))
+    }
+
+    fn track(id: u64, title: &str) -> Track {
+        let mut t = Track::from_id(id);
+        t.title = title.into();
+        t
+    }
+
+    fn queue(tracks: Vec<Track>) -> Queue {
+        Queue { tracks, index: 0, advance: 0, error: None, running: true, retired: false, radio: true, filling: false, repeat: false }
+    }
+
+    fn ids(q: &Queue) -> Vec<u64> {
+        q.tracks.iter().map(|t| t.id).collect()
+    }
+
+    #[test]
+    fn only_the_newest_request_may_start() {
+        let p = player();
+        let older = p.begin();
+        let newer = p.begin();
+        assert!(p.start(Vec::new(), &older, Radio::Off).is_none(), "an older search that finishes late must not start anything");
+        assert!(p.start(Vec::new(), &newer, Radio::Off).is_some());
+    }
+
+    #[test]
+    fn a_stop_overtakes_a_search_on_its_way() {
+        let p = player();
+        let search = p.begin();
+        assert!(p.busy(), "a search on its way is busy");
+        assert!(p.stop(), "stopping a search is something done");
+        assert!(p.start(Vec::new(), &search, Radio::Off).is_none());
+        drop(search);
+        assert!(!p.busy());
+        assert!(!p.stop(), "nothing to stop now");
+    }
+
+    #[test]
+    fn tracks_like_the_first_come_right_after_it() {
+        let mut q = queue(vec![track(1, "seed"), track(2, "found b"), track(3, "found c")]);
+        let added = merge(&mut q, vec![track(4, "like d"), track(2, "found b"), track(5, "like e")], Insert::AfterCurrent);
+        assert_eq!(added, 2);
+        assert_eq!(ids(&q), [1, 4, 5, 2, 3], "the rest of the search after the tracks like the first one");
+        merge(&mut q, vec![track(6, "more f")], Insert::End);
+        assert_eq!(ids(&q), [1, 4, 5, 2, 3, 6]);
+    }
+
+    #[test]
+    fn one_song_uploaded_twice_is_played_once() {
+        let mut q = queue(vec![track(1, "Тбили - Катя")]);
+        let added = merge(&mut q, vec![track(2, "тбили – Катя"), track(3, "Тбили - Катя (часть 2)"), track(4, "ТБИЛИ КАТЯ")], Insert::End);
+        assert_eq!(added, 1, "only the second part is another song");
+        assert_eq!(ids(&q), [1, 3]);
+    }
+
+    #[test]
+    fn an_ended_or_retired_queue_takes_nothing() {
+        let mut q = queue(vec![track(1, "a")]);
+        q.retired = true;
+        assert_eq!(merge(&mut q, vec![track(2, "b")], Insert::End), 0);
+        q.retired = false;
+        q.running = false;
+        assert_eq!(merge(&mut q, vec![track(2, "b")], Insert::End), 0);
+    }
+
+    #[test]
+    fn the_cores_request_takes_over_what_a_quick_phrase_started() {
+        let p = player();
+        // A session that plays, without a worker (the worker would fail these tracks at once).
+        *p.current.lock().unwrap() = Some(Arc::new(Session { flags: Flags::new(), queue: Mutex::new(queue(vec![track(1, "Не уходи")])) }));
+        p.note_quick("тбили");
+        assert!(!p.takes_over_quick("кто там", Duration::from_secs(20)), "another request is another request");
+        assert!(p.takes_over_quick("Тбили Тёплый", Duration::from_secs(20)), "the model names it a little otherwise");
+        assert!(!p.takes_over_quick("тбили", Duration::from_secs(20)), "answered once");
+        p.note_quick("тбили");
+        *p.quick.lock().unwrap() = Some(("тбили".into(), Instant::now() - Duration::from_secs(30)));
+        assert!(!p.takes_over_quick("тбили", Duration::from_secs(20)), "too long ago");
+        p.note_quick("тбили");
+        p.stop();
+        assert!(!p.takes_over_quick("тбили", Duration::from_secs(20)), "nothing plays any more");
+    }
+
+    #[test]
+    fn jarvis_and_alice_lower_the_music_each_on_their_own() {
+        let p = player();
+        let level = |p: &Player| p.duck.load(Ordering::Acquire);
+        p.duck(true);
+        p.duck_for_alice(true);
+        assert_eq!(level(&p), DUCK_LEVEL);
+        p.duck(false);
+        assert_eq!(level(&p), DUCK_LEVEL, "Alice still talks");
+        p.duck_for_alice(false);
+        assert_eq!(level(&p), 1000);
+        p.duck_for_alice(true);
+        *p.alice_until.lock().unwrap() = Some(Instant::now() - Duration::from_secs(1));
+        p.release_stale_duck();
+        assert_eq!(level(&p), 1000, "a missed end of Alice's turn lets the music up");
+        assert!(!p.core_follows());
+        p.note_core_poll();
+        assert!(p.core_follows());
+    }
+
+    #[test]
+    fn a_retired_session_starts_no_track() {
+        let p = player();
+        let session = Arc::new(Session { flags: Flags::new(), queue: Mutex::new(queue(vec![track(1, "a"), track(2, "b")])) });
+        retire(&session);
+        run_queue(&p.client, &p.make_sink, &p.notify, &session);
+        let q = session.queue.lock().unwrap();
+        assert_eq!((q.index, q.error.is_none(), q.running), (0, true, false), "not even the first track was tried");
+    }
+}

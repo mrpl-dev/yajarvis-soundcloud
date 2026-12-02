@@ -1,0 +1,321 @@
+"""Drives the plugin binary the way the Jarvis core 0.10.28 does (framed JSON on stdin / stdout): as the core's music
+player (RPC `music` and `volume`, docs/PLUGINS.md 5.6b of YaJarvis) and with the plugin's own quick phrases
+(`command`). Runs the host build of the plugin in Docker with a fake aplay, so no speaker is needed; SoundCloud
+itself is real. Usage: python -I scripts/protocol_test.py"""
+import json
+import os
+import struct
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.stdout.reconfigure(encoding="utf-8")
+
+
+def frame(value) -> bytes:
+    body = json.dumps(value, ensure_ascii=False).encode("utf-8")
+    return struct.pack("<I", len(body)) + body
+
+
+class Plugin:
+    def __init__(self):
+        (ROOT / "dist").mkdir(exist_ok=True)
+        # Alice's log as the plugin finds it on the speaker; the test writes her lines into it.
+        self.maind = ROOT / "dist" / "fake-maind.log"
+        self.maind.write_text("", encoding="utf-8")
+        self.mediad = ROOT / "dist" / "fake-mediad.log"
+        self.mediad.write_text("", encoding="utf-8")
+        cmd = [
+            "docker", "run", "--rm", "-i", "-e", "SC_DEBUG=1",
+            "-v", f"{ROOT}:/src", "-v", "yjsc-cargo:/cargo", "-v", "yjsc-target-host:/target",
+            "-v", f"{ROOT / 'scripts' / 'fake-aplay.sh'}:/usr/bin/aplay:ro",
+            "-v", f"{self.maind}:/data/quasar/daemons_logs/maind.log",
+            "-v", f"{self.mediad}:/data/quasar/daemons_logs/mediad.log",
+            "-w", "/src/dist", "yajarvis-sc-build",
+            "sh", "-c", "cd /src && cargo build -q --bin soundcloud && cd /src/dist && exec /target/debug/soundcloud",
+        ]
+        self.log = open(ROOT / "protocol-test.log", "wb")
+        self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log, env={**os.environ, "MSYS_NO_PATHCONV": "1"})
+
+    def send(self, value):
+        self.proc.stdin.write(frame(value))
+        self.proc.stdin.flush()
+
+    def read(self):
+        head = self.proc.stdout.read(4)
+        if len(head) < 4:
+            raise EOFError("the plugin closed its output")
+        (size,) = struct.unpack("<I", head)
+        return json.loads(self.proc.stdout.read(size))
+
+    def call(self, method, params=None):
+        started = time.time()
+        self.send({"method": method, "params": params})
+        reply = self.read()
+        return reply, time.time() - started
+
+    def music(self, op, **args):
+        """The core's music player: {"result": {...}} or {"error": "..."}."""
+        reply, secs = self.call("music", {"op": op, "args": args or None})
+        return reply, secs
+
+    def say(self, phrase):
+        reply, secs = self.call("command", phrase)
+        return reply.get("result"), secs
+
+    def alice(self, *lines):
+        """Lines as Alice writes them to maind.log (taken from the speaker, 02.12)."""
+        with open(self.maind, "a", encoding="utf-8") as f:
+            for line in lines:
+                f.write(line + "\n")
+
+    def alice_media(self, *lines):
+        """Lines as Alice's media player writes them to mediad.log."""
+        with open(self.mediad, "a", encoding="utf-8") as f:
+            for line in lines:
+                f.write(line + "\n")
+
+
+def check(ok, what):
+    print(("ok   " if ok else "FAIL ") + what)
+    if not ok:
+        check.failed += 1
+
+
+check.failed = 0
+
+
+def status_of(p):
+    """What the plugin says to «что сейчас играет» while it plays."""
+    answer, _ = p.say("саундклауд что играет")
+    return answer or ""
+
+
+def main():
+    p = Plugin()
+    p.send({"method": "init", "params": {"api": 1, "settings": {"proxy": "", "originals": "да", "volume": 100}, "info": {"model": "midi"}}})
+    hello = p.read()
+    tools = hello["result"]["tools"]
+    check(tools == [], f"no tools of its own (the core gives play_music / music_control): {tools}")
+
+    # A plugin that has not been used yet takes nothing without the service's name, nor talk about the service.
+    for phrase in ("включи свет", "включи тбили", "пауза", "дальше", "который час", "что такое саундклауд", "сделай саундклауд погромче"):
+        answer, _ = p.say(phrase)
+        check(answer is None, f"not ours before the plugin is used: {phrase!r}")
+
+    answer, _ = p.say("саундклауд тест")
+    check(answer.startswith("Rust-плагин SoundCloud на связи.") and "Версия" in answer, f"the test phrase: {answer!r}")
+    answer, _ = p.say("саунд клауд тест")
+    check(answer.startswith("Rust-плагин SoundCloud на связи."), "the test phrase as the recognizer splits it")
+    # The test phrase is a use of the plugin: a bare «включи X» right after it is SoundCloud (heard on the speaker 02.12).
+    answer, _ = p.say("включи тбили")
+    check(answer is not None and (answer.startswith("Включаю") or answer.startswith("Ищу в SoundCloud:")), f"«включи тбили» right after the test phrase is ours: {answer!r}")
+    time.sleep(2)
+    p.music("stop")
+
+    # --- The core's music player.
+    reply, _ = p.music("state")
+    check(reply["result"]["state"]["active"] is False, "idle: the source is not active (the core stops asking)")
+
+    reply, secs = p.music("play", query="тбили")
+    res = reply.get("result", {})
+    print(f"     music play -> {res.get('value', reply)} in {secs:.1f} s")
+    check(res.get("value", {}).get("Title") and res.get("state", {}).get("playing") is True and res["state"]["active"] is True,
+          "play answers with the track and a playing, active state")
+    check(res.get("value", {}).get("ID", "").startswith("sc:") and secs < 10, "the track's id is ours, the answer comes in seconds")
+
+    time.sleep(5)
+    reply, _ = p.music("state")
+    st = reply["result"]["state"]
+    print(f"     state -> {st}")
+    check(st["playing"] is True and st["cur"]["Title"] and st["pos"] > 0, "state: playing, with the track and a position")
+    reply, _ = p.music("snapshot")
+    snap = reply["result"]["value"]
+    print(f"     snapshot -> source={snap['source']} track={snap['track']['Title']!r} queue={snap['queue']} next={len(snap['next'])} dur={snap['dur']}")
+    check(snap["source"] == "soundcloud" and snap["source_name"] == "SoundCloud" and snap["queue"] > 1 and snap["next"],
+          "snapshot for the web player: the source, the track and what comes next")
+
+    reply, _ = p.music("pause")
+    check(reply["result"]["value"] is True and reply["result"]["state"]["paused"] is True, "pause")
+    time.sleep(1.5)
+    s1 = p.music("state")[0]["result"]["state"]["pos"]
+    time.sleep(2)
+    s2 = p.music("state")[0]["result"]["state"]["pos"]
+    check(s1 == s2, f"the position stands still while paused ({s1} / {s2})")
+    reply, _ = p.music("resume")
+    check(reply["result"]["value"] is True and reply["result"]["state"]["playing"] is True, "resume")
+
+    reply, _ = p.call("volume", {"v": 0.18})
+    check(reply.get("result", "x") is None, "volume 0.18 (the core's ducking) is accepted")
+    p.call("volume", {"v": 0.95})
+    for kind in ("dialog.listening", "dialog.thinking", "dialog.speaking_start", "dialog.speaking_end", "dialog.ended"):
+        p.call("event", {"type": kind, "ts": 1, "profile": "p", "engine": "classic"})
+    check(True, "dialog events accepted")
+
+    reply, _ = p.music("next")
+    check(reply["result"]["value"] is True, "next")
+    time.sleep(3)
+    status = status_of(p)
+    print(f"     after next: {status}")
+    check("трек 2 из" in status, "next moved to track 2")
+    p.music("prev")
+    time.sleep(3)
+    check("трек 1 из" in status_of(p), "prev moved back to track 1")
+
+    reply, _ = p.music("repeat", on=True)
+    check(reply["result"]["value"] is True and reply["result"]["state"]["repeat"] is True, "repeat on")
+    p.music("repeat", on=False)
+    reply, _ = p.music("seek", delta=30, abs=False)
+    check(reply["result"]["value"] is True, "seek forward 30 s")
+
+    reply, secs = p.music("enqueue", query="boulevard depo")
+    print(f"     enqueue -> {reply.get('result', reply).get('value')} in {secs:.1f} s")
+    check(reply.get("result", {}).get("value", {}).get("Title"), "enqueue adds a track while playing")
+
+    reply, _ = p.music("stop")
+    check(reply["result"]["value"] is True and reply["result"]["state"]["active"] is False, "stop: not active any more")
+    reply, _ = p.music("state")
+    check(reply["result"]["state"]["active"] is False and reply["result"]["state"]["playing"] is False, "state after stop")
+
+    reply, _ = p.music("propose", query="что-нибудь интересное")
+    check("неизвестная" in reply.get("error", ""), f"propose is unknown, the core falls back to play: {reply}")
+    reply, _ = p.music("like", liked=True)
+    check("неизвестная" in reply.get("error", ""), "like is unknown (no account)")
+
+    reply, _ = p.music("play", query="skrillex")
+    print(f"     music play skrillex -> {reply.get('result', reply).get('value')}")
+    check(reply.get("result", {}).get("value", {}).get("Author") == "Skrillex", "an artist's name plays the artist's account")
+    reply, secs = p.music("related")
+    print(f"     related -> {reply.get('result', reply).get('value')} in {secs:.1f} s")
+    check(str(reply.get("result", {}).get("value", "")).startswith("Включаю похожее:"), "related starts the tracks like the current one")
+    p.music("stop")
+
+    # «Моё любимое»: without a profile the reason in words; with an open one (Skrillex's) its likes.
+    reply, _ = p.music("play_liked", shuffle=False)
+    check("не указан профиль" in reply.get("error", ""), f"no profile: the reason in words: {reply}")
+    p.send({"method": "configure", "params": {"proxy": "", "originals": "да", "volume": 100, "profile": "https://soundcloud.com/skrillex/likes"}})
+    p.read()
+    reply, secs = p.music("play_liked", shuffle=True)
+    print(f"     play_liked shuffle -> {reply.get('result', reply).get('value')} in {secs:.1f} s")
+    check(reply.get("result", {}).get("state", {}).get("playing") is True, "the core's play_liked plays the profile's likes")
+    p.music("stop")
+    answer, secs = p.say("включи моё любимое")
+    print(f"     «включи моё любимое» -> {answer!r} in {secs:.1f} s")
+    check(answer in ("Включаю.", "Включаю ваше любимое."), "a profile set: «включи моё любимое» without the service's name")
+    time.sleep(4)
+    check(status_of(p).startswith("Играет"), "the likes play")
+    p.music("stop")
+
+    reply, _ = p.music("play", query="zzzzqqqqxxxx9876543210notatrack")
+    print(f"     nothing -> {reply}")
+    check("ничего не нашлось" in reply.get("error", "") and "http" not in reply.get("error", ""), "an empty search is an error in words, no address")
+
+    # --- The plugin's own quick phrases (the core hands over the phrase, 2 s).
+    answer, secs = p.say("включи на Sound Cloud Тбили")
+    print(f"     voice play -> {answer!r} in {secs:.1f} s")
+    check(answer == "Включаю." or (answer or "").startswith("Ищу в SoundCloud:"), "a short answer, and the conversation is closed (no passthrough)")
+    check(secs < 2, "«включи на Sound Cloud Тбили» within the 2 s of a command")
+    time.sleep(4)
+    before = p.music("state")[0]["result"]["state"]
+    check(before["playing"] is True, "music started by a phrase shows in the state the core asks for")
+    # The model heard the phrase too and asks the core for the same: taken over, not started again.
+    reply, _ = p.music("play", query="Тбили Тёплый")
+    after = reply["result"]["state"]
+    print(f"     take over -> {reply['result']['value']['Title']!r}, pos {before['pos']} -> {after['pos']}")
+    check(reply["result"]["value"]["ID"] == before["cur"]["ID"] and after["pos"] >= before["pos"], "the core's request takes the running session over (no restart)")
+    time.sleep(1)
+    reply, _ = p.music("play", query="Тбили")
+    check(p.music("state")[0]["result"]["state"]["pos"] < 2.5, "a second request is a new request: it starts again")
+    for phrase, expected in (("пауза", "Пауза."), ("продолжи", "Продолжаю."), ("дальше", "Следующий трек."), ("назад", "Предыдущий трек.")):
+        answer, _ = p.say(phrase)
+        check(answer == expected, f"{phrase!r} -> {answer!r}")
+        time.sleep(1.5)
+    answer, _ = p.say("включи свет")
+    check(answer is None, "another phrase is still not ours while playing")
+    answer, _ = p.say("останови музыку")
+    check(answer == "Остановил.", "«останови музыку»")
+    answer, _ = p.say("пауза")
+    check(answer is None, "after the stop «пауза» is not ours again")
+
+    # «Что включить?», a fragment of the name that comes first, then the title.
+    answer, _ = p.say("включи саундклауд")
+    check(answer == "Что включить в SoundCloud?", f"«включи саундклауд» asks what: {answer!r}")
+    answer, _ = p.say("саунд")
+    check(answer is None, "a fragment «саунд» of the next phrase is not a title (heard on the speaker 02.12)")
+    answer, _ = p.say("тбили")
+    print(f"     answer «тбили» -> {answer!r}")
+    check(answer and (answer.startswith("Включаю") or answer.startswith("Ищу в SoundCloud:")), "a bare title answers «Что включить?»")
+    time.sleep(3)
+    answer, _ = p.say("саундклауд стоп")
+    check(answer == "Остановил.", "«саундклауд стоп»")
+
+    # --- Alice: the pause button and «Алиса, музыку останови» reach music the core does not follow.
+    answer, _ = p.say("саундклауд кто там")
+    check(answer == "Включаю." or (answer or "").startswith("Ищу в SoundCloud:"), "«саундклауд кто там» plays")
+    time.sleep(5)  # no state polls from here on: the core does not follow this music, the button is the plugin's
+    p.alice("[1597:1632] [2026-12-02 16:10:00.000] [sdk] [info] [button] Toggle play/pause")
+    time.sleep(0.5)
+    # Alice's player resumes her own paused track on the same press (heard on the speaker 02.12).
+    p.alice_media("[1772:8788] [2026-12-02 16:21:24.388] [media] [info] [gstreamer_audio_player2.cpp:2104] [audio stream=105055028 mark=wT86Gg] Notification: Resumed")
+    time.sleep(1.5)
+    status = status_of(p)
+    check(status.startswith("На паузе"), f"the pause button pauses the plugin's music, and hers resuming does not change it: {status!r}")
+    p.alice("[1597:1632] [2026-12-02 16:10:03.000] [sdk] [info] [button] Toggle play/pause")
+    time.sleep(1.5)
+    check(status_of(p).startswith("Играет"), "the pause button again: it plays on")
+    # «Алиса, пауза», then «Алиса, продолжи» that reached her only as Jarvis's text (heard on the speaker 02.12 16:36).
+    p.alice(
+        "[1597:1632] [2026-12-02 16:36:12.606] [sdk] [info] [alice_capability.cpp:604] onPhraseSpotted: алиса {\"version\": \"ru-RU\"}",
+        "[1597:1632] [2026-12-02 16:36:12.609] [sdk] [info] [alice_state_machine.cpp:414] onAliceStateChanged: LISTENING",
+        "[1597:1619] [2026-12-02 16:36:13.669] [info] [local_recognizer.cpp:197] LocalRecognizedPhrase: [пауза]",
+        "[1597:1619] [2026-12-02 16:36:13.670] [info] [fast_command_classifier.cpp:97] Parsed frames=[personal_assistant.scenarios.player.pause]",
+        "[1597:1632] [2026-12-02 16:36:14.048] [sdk] [info] [alice_state_machine.cpp:416] onRequestStateChanged: LISTENING, recognizedPhrase='Пауза'",
+        "[1597:1632] [2026-12-02 16:36:14.260] [sdk] [info] [alice_state_machine.cpp:414] onAliceStateChanged: IDLE",
+    )
+    time.sleep(1.5)
+    status = status_of(p)
+    check(status.startswith("На паузе"), f"«Алиса, пауза» pauses it: {status!r}")
+    p.alice(
+        "[1597:1632] [2026-12-02 16:36:16.063] [sdk] [info] [alice_capability.cpp:604] onPhraseSpotted: алиса {\"version\": \"ru-RU\"}",
+        "[1597:1632] [2026-12-02 16:36:16.066] [sdk] [info] [alice_state_machine.cpp:414] onAliceStateChanged: LISTENING",
+        "[1597:1632] [2026-12-02 16:36:17.333] [sdk] [info] [directive_sequencer.cpp:758] routeDirective (xxd47862f7)alice_request.TEXT_INPUT via AliceCapability, vins=jarvis-1796229377317648425",
+        "[1597:1615] [2026-12-02 16:36:17.341] [info] [fast_command_classifier.cpp:97] Parsed frames=[personal_assistant.scenarios.player.continue]",
+        "[1597:1632] [2026-12-02 16:36:18.090] [media] [info] [media_stats.cpp:190] event=track_start, payload={\"codec\":\"AacMp4\",\"id\":\"105055028\"}",
+        "[1597:1632] [2026-12-02 16:36:18.094] [sdk] [info] [alice_state_machine.cpp:414] onAliceStateChanged: IDLE",
+    )
+    time.sleep(1.5)
+    status = status_of(p)
+    check(status.startswith("Играет"), f"«Алиса, продолжи» handed to her by Jarvis resumes the plugin's music: {status!r}")
+    p.alice(
+        "[1597:1632] [2026-12-02 15:58:18.144] [sdk] [info] [alice_capability.cpp:604] onPhraseSpotted: алиса {\"version\": \"ru-RU\"}",
+        "[1597:1632] [2026-12-02 15:58:18.147] [sdk] [info] [alice_state_machine.cpp:414] onAliceStateChanged: LISTENING",
+        "[1597:1632] [2026-12-02 15:58:20.517] [sdk] [info] [alice_state_machine.cpp:416] onRequestStateChanged: LISTENING, recognizedPhrase='Музыку останови'",
+        "[1597:1632] [2026-12-02 15:58:20.533] [sdk] [info] [alice_state_machine.cpp:414] onAliceStateChanged: BUSY, recognizedPhrase='Музыку останови'",
+        "[1597:1632] [2026-12-02 15:58:20.982] [sdk] [info] [alice_state_machine.cpp:414] onAliceStateChanged: IDLE",
+    )
+    time.sleep(1.5)
+    status = status_of(p)
+    check(status.startswith("На паузе"), f"«Алиса, музыку останови» pauses it, as she does her own: {status!r}")
+
+    answer, _ = p.say("саундклауд тест")
+    print(f"     {answer}")
+    check("Событий разговора получено 5" in answer, "the test phrase tells the state and counts the dialog events")
+
+    p.send({"method": "shutdown"})
+    time.sleep(1)
+    p.proc.stdin.close()
+    p.proc.wait(timeout=30)
+    p.log.close()
+    log = (ROOT / "protocol-test.log").read_text(encoding="utf-8", errors="replace")
+    check("фраза «который час»" in log and "→ не моя" in log, "every phrase is in the log, the ones not taken too")
+    check("ядро: music play" in log, "the core's requests are in the log")
+    check("Алиса: Pause → сделано" in log and "кнопка: пауза" in log, "Alice's stop (a pause) and the button are in the log")
+    check("Алиса продолжила свою музыку вслед за нашей" in log, "Alice's music resumed by the button is put back on pause")
+    check("Алиса: Pause → сделано" in log and "Джарвис передал Алисе: Resume → сделано" in log, "her pause and Jarvis's «продолжи» are in the log")
+    print(f"\n{'ALL OK' if not check.failed else str(check.failed) + ' FAILED'}; the plugin's log: protocol-test.log")
+    sys.exit(1 if check.failed else 0)
+
+
+main()

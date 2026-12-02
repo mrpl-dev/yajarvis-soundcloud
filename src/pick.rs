@@ -1,0 +1,334 @@
+//! Whether a track is what was asked for, and whether a track SoundCloud calls related belongs with the rest.
+//!
+//! The search of SoundCloud finds something for any words, and Jarvis often mishears a name over music: a track is
+//! played only when its title or author has at least half of the words asked for. A name is recognised in either
+//! alphabet and a letter or two off, the way it is heard or spelt: «кино» is Kino, «рамштайн» Rammstein, «бульвар
+//! депо» Boulevard Depo.
+//!
+//! Of what is found, the tracks with more of the words go first, and long recordings (mixes, sets, a five-hour
+//! «Рамштайн») after the songs unless a mix is asked for.
+//!
+//! The tracks SoundCloud calls related are mostly the same circle of artists, with an odd one now and then (heard on
+//! the speaker 02.12: «Fate Is a River» after «Кто ТАМ?»). Those in another alphabet than the seed and nearly all the
+//! others are left out.
+
+use crate::{sc::Track, voice::distance};
+
+/// The share of the words asked for that a track must have.
+const ENOUGH: f32 = 0.5;
+/// Words of a request that name no track: «включи песню …», the model's «… song».
+const NOT_A_NAME: &[&str] = &[
+    "песня", "песню", "песни", "трек", "треки", "трека", "альбом", "альбома", "плейлист", "музыка", "музыку", "группы", "группу",
+    "исполнителя", "артиста", "soundcloud", "саундклауд", "song", "track", "music", "the", "feat", "ft",
+];
+/// The related tracks are filtered by alphabet only when this share of them is in the seed's.
+const MOSTLY: f32 = 0.75;
+/// A recording longer than this is a mix, a set or a podcast, not a song.
+const LONG_MS: u64 = 20 * 60 * 1000;
+/// Words that ask for a long recording.
+const ASKS_LONG: &[&str] = &["микс", "миксы", "сет", "сборник", "подкаст", "mix", "set", "podcast", "dj"];
+
+/// Lowercase words of letters and digits.
+fn words(s: &str) -> Vec<String> {
+    let plain: String = s.to_lowercase().replace('ё', "е").chars().map(|c| if c.is_alphanumeric() { c } else { ' ' }).collect();
+    plain.split_whitespace().map(str::to_owned).collect()
+}
+
+/// A word in Latin letters, Cyrillic transliterated, and both folded the same way: what sounds alike is spelt
+/// alike («rammstein» and «рамштайн» → «ramstein», «ramshtain»; one letter apart is left to `distance`).
+fn latin(word: &str) -> String {
+    let mut out = String::with_capacity(word.len());
+    for c in word.chars() {
+        let t = match c {
+            'а' => "a",
+            'б' => "b",
+            'в' => "v",
+            'г' => "g",
+            'д' => "d",
+            'е' | 'э' => "e",
+            'ж' => "zh",
+            'з' => "z",
+            'и' | 'й' | 'ы' => "i",
+            'к' => "k",
+            'л' => "l",
+            'м' => "m",
+            'н' => "n",
+            'о' => "o",
+            'п' => "p",
+            'р' => "r",
+            'с' => "s",
+            'т' => "t",
+            'у' => "u",
+            'ф' => "f",
+            'х' => "h",
+            'ц' => "ts",
+            'ч' => "ch",
+            'ш' | 'щ' => "sh",
+            'ъ' | 'ь' => "",
+            'ю' => "iu",
+            'я' => "ia",
+            _ => {
+                out.push(c);
+                continue;
+            }
+        };
+        out.push_str(t);
+    }
+    let folded = out
+        .replace("ph", "f")
+        .replace("kh", "h")
+        .replace("ck", "k")
+        .replace("ou", "u")
+        .replace('c', "k")
+        .replace('q', "k")
+        .replace('w', "v")
+        .replace('x', "ks")
+        .replace('y', "i");
+    // «rammstein» → «ramstein».
+    let mut collapsed = String::with_capacity(folded.len());
+    for c in folded.chars() {
+        if !collapsed.ends_with(c) {
+            collapsed.push(c);
+        }
+    }
+    collapsed
+}
+
+/// A track's title and author as they are compared.
+struct Hay {
+    words: Vec<String>,
+    plain: String,
+    latin_words: Vec<String>,
+    latin: String,
+    /// Without the spaces: «ваупаша» is «Вау Паша».
+    joined: String,
+    latin_joined: String,
+}
+
+impl Hay {
+    fn of(t: &Track) -> Hay {
+        let author = t.user.as_ref().map(|u| u.username.as_str()).unwrap_or("");
+        let words = words(&format!("{} {author}", t.title));
+        let latin_words: Vec<String> = words.iter().map(|w| latin(w)).collect();
+        Hay { plain: words.join(" "), latin: latin_words.join(" "), joined: words.concat(), latin_joined: latin_words.concat(), words, latin_words }
+    }
+}
+
+/// A word asked for is in the title or the author: as it is, in the other alphabet, or a letter or two off.
+fn hit(word: &str, hay: &Hay) -> bool {
+    // Short words only whole: «на» is not in «нашла».
+    if word.chars().count() < 3 {
+        return hay.words.iter().any(|w| w == word);
+    }
+    if hay.plain.contains(word) {
+        return true;
+    }
+    let l = latin(word);
+    if l.chars().count() >= 3 && hay.latin.contains(&l) {
+        return true;
+    }
+    // Two words heard as one: long enough not to be found by chance across the spaces.
+    if word.chars().count() >= 5 && (hay.joined.contains(word) || hay.latin_joined.contains(&l)) {
+        return true;
+    }
+    let n = l.chars().count();
+    hay.latin_words.iter().any(|w| {
+        let shorter = n.min(w.chars().count());
+        // Short words are too alike: «фрея» is not «фея», «полёт» not «поёт».
+        let allowed = match shorter {
+            0..=4 => 0,
+            5..=7 => 1,
+            _ => 2,
+        };
+        allowed > 0 && distance(&l, w) <= allowed
+    })
+}
+
+/// The share of the words of `query` found in the track's title or author; `None` when the query names nothing
+/// («включи песню»).
+pub fn relevance(query: &str, t: &Track) -> Option<f32> {
+    let asked: Vec<String> = words(query).into_iter().filter(|w| !NOT_A_NAME.contains(&w.as_str())).collect();
+    if asked.is_empty() {
+        return None;
+    }
+    let hay = Hay::of(t);
+    Some(asked.iter().filter(|w| hit(w, &hay)).count() as f32 / asked.len() as f32)
+}
+
+/// The tracks found for `query` that are what was asked for: those with more of the words first, songs before long
+/// recordings, SoundCloud's order otherwise.
+pub fn asked_for(query: &str, tracks: Vec<Track>) -> Vec<Track> {
+    let total = tracks.len();
+    let mut rated: Vec<(f32, Track)> = Vec::with_capacity(total);
+    let mut dropped: Vec<String> = Vec::new();
+    for t in tracks {
+        match relevance(query, &t) {
+            Some(r) if r < ENOUGH => dropped.push(t.name()),
+            r => rated.push((r.unwrap_or(1.0), t)),
+        }
+    }
+    if !dropped.is_empty() {
+        eprintln!("search: «{query}»: не похожи на запрос {} из {total}: {}", dropped.len(), dropped.iter().take(3).cloned().collect::<Vec<_>>().join("; "));
+    }
+    let long_asked = words(query).iter().any(|w| ASKS_LONG.contains(&w.as_str()));
+    let long = |t: &Track| !long_asked && t.duration.is_some_and(|ms| ms > LONG_MS);
+    // Stable: SoundCloud's order (originals first) stays among equals.
+    rated.sort_by(|(a, x), (b, y)| b.total_cmp(a).then_with(|| long(x).cmp(&long(y))));
+    rated.into_iter().map(|(_, t)| t).collect()
+}
+
+/// The tracks in a random order («моё любимое вперемешку»): Fisher–Yates on a xorshift seeded by the clock.
+pub fn shuffle<T>(items: &mut [T]) {
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1);
+    let mut x = nanos | 1;
+    for i in (1..items.len()).rev() {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        items.swap(i, (x % (i as u64 + 1)) as usize);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Script {
+    Cyrillic,
+    Latin,
+    /// Digits, symbols, other alphabets: nothing to tell by.
+    Other,
+}
+
+fn script(t: &Track) -> Script {
+    let author = t.user.as_ref().map(|u| u.username.as_str()).unwrap_or("");
+    let text = format!("{} {author}", t.title);
+    if text.chars().any(|c| ('\u{0400}'..='\u{04FF}').contains(&c)) {
+        Script::Cyrillic
+    } else if text.chars().any(|c| c.is_ascii_alphabetic()) {
+        Script::Latin
+    } else {
+        Script::Other
+    }
+}
+
+/// The tracks related to `seed`, without the odd ones out: those in another alphabet than the seed when nearly all
+/// the others are in the seed's. A mixed list is kept whole.
+pub fn like_seed(seed: &Track, related: Vec<Track>) -> Vec<Track> {
+    let own = script(seed);
+    if own == Script::Other || related.is_empty() {
+        return related;
+    }
+    let same = related.iter().filter(|t| script(t) == own).count();
+    if (same as f32) < MOSTLY * related.len() as f32 {
+        return related;
+    }
+    let (kept, dropped): (Vec<Track>, Vec<Track>) = related.into_iter().partition(|t| matches!(script(t), s if s == own || s == Script::Other));
+    if !dropped.is_empty() {
+        let names: Vec<String> = dropped.iter().take(3).map(Track::name).collect();
+        eprintln!("radio: к «{}» не подходят {}: {}", seed.name(), dropped.len(), names.join("; "));
+    }
+    kept
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sc::User;
+
+    fn track(author: &str, title: &str) -> Track {
+        let mut t = Track::from_id(1);
+        t.title = title.to_owned();
+        t.user = Some(User { username: author.to_owned(), avatar_url: None });
+        t
+    }
+
+    fn ok(query: &str, author: &str, title: &str) -> bool {
+        relevance(query, &track(author, title)).is_none_or(|r| r >= ENOUGH)
+    }
+
+    #[test]
+    fn found_on_soundcloud_for_real_requests() {
+        // The searches of 02.12 on the speaker: every first hit and the rest of the list are what was asked for.
+        assert!(ok("кто там", "XTO TAM?", "Кто ТАМ? - I Want You"));
+        assert!(ok("кто там", "Alexandra  Grigorenko", "Тбили & Жека Кто ТАМ - Не Любит"));
+        assert!(ok("тбили", "ХТБ", "ХТБ & Тбили Тёплый - Не уходи"));
+        assert!(ok("тбили", "ky.ch", "Бывшая-Тбили"));
+        assert!(ok("жека", "fgfff", "Жека - Кукушка"));
+        assert!(ok("кто", "goriinyamv", "кто?-земфира"));
+    }
+
+    #[test]
+    fn a_name_in_the_other_alphabet_or_a_letter_off() {
+        assert!(ok("кино", "Kino", "Gruppa krovi"));
+        assert!(ok("kino", "Кино", "Группа крови"));
+        assert!(ok("рамштайн", "Rammstein", "Du Hast"));
+        assert!(ok("скриптонит", "Scriptonite", "Положение"));
+        assert!(ok("моргенштерн", "MORGENSHTERN", "Cadillac"));
+        assert!(ok("бульвар депо", "Boulevard Depo", "Friendly Fire"));
+        assert!(ok("линкин парк", "Linkin Park", "Numb"));
+        assert!(ok("группа крови", "Кино", "Группа крови"), "«группа» is a word of the title here");
+        assert!(ok("песню кино", "Kino", "Звезда по имени Солнце"), "the words that name no track are left out");
+    }
+
+    #[test]
+    fn what_was_not_asked_for() {
+        assert!(!ok("рамштайн", "DeDuOle", "Fate Is a River"));
+        assert!(!ok("кто там", "YNLF Twaine", "AllNightWitUu"));
+        assert!(!ok("ксилофонщик", "Тбили", "Катя"), "a misheard word finds nothing like it");
+        assert!(ok("ваупаша", "Shuvee", "Вау Паша ти шо куриш?"), "two words heard as one (found on SoundCloud 02.12)");
+        assert!(!ok("фрея полёт", "Paul Belasky", "Фея (поёт Павел Белявский)"), "short words a letter off are other words");
+        assert!(!ok("на", "Любэ", "Конь"), "a short word only whole");
+        assert!(ok("как на войне", "Агата Кристи", "Как на войне"));
+        assert_eq!(relevance("песню", &track("a", "b")), None, "nothing named: nothing to compare");
+    }
+
+    #[test]
+    fn the_found_tracks_keep_their_order() {
+        let found = vec![track("Random", "Fate Is a River"), track("XTO TAM?", "Кто ТАМ? - I Want You"), track("sla1mY", "Кто там - Наизусть")];
+        let kept: Vec<String> = asked_for("кто там", found).iter().map(Track::name).collect();
+        assert_eq!(kept, ["XTO TAM? — Кто ТАМ? - I Want You", "sla1mY — Кто там - Наизусть"]);
+    }
+
+    #[test]
+    fn more_of_the_words_first_and_songs_before_mixes() {
+        let timed = |author: &str, title: &str, mins: u64| {
+            let mut t = track(author, title);
+            t.duration = Some(mins * 60 * 1000);
+            t
+        };
+        // «рамштайн» on SoundCloud 02.12: a five-and-a-half-hour recording came first.
+        let found = vec![timed("Zaichos", "Рамштайн", 335), timed("Best Real Trap", "Rammstein - Sonne Рамштайн", 3), timed("SOGEKING", "Рамштайн", 2)];
+        let order: Vec<String> = asked_for("рамштайн", found.clone()).iter().map(Track::name).collect();
+        assert_eq!(order, ["Best Real Trap — Rammstein - Sonne Рамштайн", "SOGEKING — Рамштайн", "Zaichos — Рамштайн"]);
+        assert_eq!(asked_for("рамштайн микс", found)[0].name(), "Zaichos — Рамштайн", "a mix asked for keeps its place");
+        // «жека кто там нежная»: the track with all four words before those with three.
+        let found = vec![track("Alexandra Grigorenko", "Тбили & Жека Кто ТАМ - Не Любит"), track("Жека Расту", "Кто ТАМ - Нежная")];
+        assert_eq!(asked_for("жека кто там нежная", found)[0].title, "Кто ТАМ - Нежная");
+    }
+
+    #[test]
+    fn shuffled_is_the_same_tracks() {
+        let mut v: Vec<u32> = (0..200).collect();
+        shuffle(&mut v);
+        assert_ne!(v, (0..200).collect::<Vec<_>>(), "200 in their own order by chance: practically never");
+        v.sort_unstable();
+        assert_eq!(v, (0..200).collect::<Vec<_>>());
+        shuffle(&mut Vec::<u32>::new());
+        shuffle(&mut [1]);
+    }
+
+    #[test]
+    fn the_odd_one_out_of_the_radio() {
+        // SoundCloud's related tracks to «Кто ТАМ? - I Want You», 02.12: one in Latin letters among Russian rap.
+        let seed = track("XTO TAM?", "Кто ТАМ? - I Want You");
+        let mut related: Vec<Track> = (0..10).map(|i| track("Raion Tepliy", &format!("Жека кто там - газетная {i}"))).collect();
+        related.insert(1, track("YNLF Twaine", "AllNightWitUu"));
+        related.push(track("★", "21"));
+        let kept = like_seed(&seed, related);
+        assert_eq!(kept.len(), 11, "the Latin one is left out, digits only stay");
+        assert!(kept.iter().all(|t| t.title != "AllNightWitUu"));
+        // A mixed list is kept whole; so is an English seed's English radio.
+        let mixed = vec![track("A", "Кино"), track("B", "Numb"), track("C", "Numb 2")];
+        assert_eq!(like_seed(&track("Кино", "Звезда"), mixed).len(), 3);
+        let english = vec![track("Linkin Park", "In The End"), track("Rammstein", "Sonne"), track("Kino", "Gruppa krovi"), track("Muse", "Uprising")];
+        assert_eq!(like_seed(&track("Linkin Park", "Numb"), english).len(), 4);
+    }
+}

@@ -1,0 +1,44 @@
+[package]
+name = "yajarvis-soundcloud"
+version = "0.0.17"
+edition = "2024"
+license = "MIT"
+description = "SoundCloud for YaJarvis as a Rust package (kind: rust)"
+publish = false
+
+# The plugin itself (talks to Jarvis) and the SoundCloud client it is built on.
+[lib]
+name = "soundcloud_plugin"
+path = "src/lib.rs"
+
+[[bin]]
+name = "soundcloud"
+path = "src/main.rs"
+
+# A command-line check of the client on the PC: search, a link, a stream (scripts/probe.sh).
+[[bin]]
+name = "probe"
+path = "src/bin/probe.rs"
+
+[dependencies]
+# The plugin SDK lives in the YaJarvis repository (not on crates.io); pinned to the release the plugin is built for.
+jarvis-plugin-sdk = { git = "https://github.com/newfpv/YaJarvis", tag = "v0.10.28", features = ["process"] }
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# The decoders soundya uses: MP3, AAC in ADTS and in (fragmented) MP4.
+symphonia = { version = "0.5.4", default-features = false, features = ["mp3", "aac", "isomp4"] }
+tokio = { version = "1", default-features = false, features = ["rt", "macros", "time", "sync", "process", "io-util", "io-std"] }
+# The HTTP client soundya uses on this speaker: rustls, JSON, http / socks5 proxies.
+ureq = { version = "2.12", default-features = false, features = ["tls", "json", "socks-proxy"] }
+
+# The heavy part here is the AAC decoder on a small ARM that also runs the wake word and Alice, so speed counts more
+# than the last megabyte of flash (YaJarvis itself uses "z"). Panics unwind: a bad stretch of a stream fails one track
+# (`player::run_queue` catches it), it does not kill the plugin.
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
+debug = false
+incremental = false

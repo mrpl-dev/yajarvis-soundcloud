@@ -1,0 +1,339 @@
+//! SoundCloud for YaJarvis as a Rust package: the speaker plays SoundCloud itself, without soundya.
+//!
+//! The core talks to the plugin over stdin / stdout in framed JSON, one call at a time (see `docs/NATIVE-PLUGINS.md`
+//! and `docs/PLUGINS.md` 5.6b of YaJarvis). stdout belongs to the protocol: diagnostics go to stderr only (they land
+//! in Jarvis's log). A call that runs over its time gets the plugin killed, and while a call is on the core sends
+//! nothing else: anything slow (the stream) runs on its own threads.
+//!
+//! Two ways in: the core's music player (`music`, `volume`: the model's `play_music`, «пауза», the button, the web
+//! player; see `provider`) and the plugin's own quick phrases (`command`: «саундклауд тбили», «саундклауд пауза»).
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU8, AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use jarvis_plugin_sdk::{Map, Plugin, Response, Value, process};
+use soundcloud_plugin::{
+    alice, buffer,
+    audio::{AplaySink, Flags, Sink},
+    earcon::{self, Earcon},
+    player::{MakeSink, Notify, Player, Ticket},
+    provider::{self, Found},
+    sc::{self, Client},
+    voice::{self, Memory, Voice},
+};
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// A fast command has 2 s: the answer is given within this, and a search that is not done yet goes on in the
+/// background and starts the music when it is.
+const COMMAND_SEARCH_WAIT: Duration = Duration::from_millis(1600);
+/// Values of the proxy setting that mean «no proxy»: the panel keeps a password field when it is left empty.
+const NO_PROXY: &[&str] = &["нет", "-", "без прокси", "direct", "none", "off"];
+
+fn proxy_of(settings: &Map<String, Value>) -> String {
+    let proxy = settings.get("proxy").and_then(Value::as_str).unwrap_or("").trim();
+    if NO_PROXY.contains(&proxy.to_lowercase().as_str()) { String::new() } else { proxy.to_owned() }
+}
+
+struct SoundCloud {
+    player: Arc<Player>,
+    info: Value,
+    events: AtomicU64,
+    last_event: Mutex<String>,
+    proxy_set: Mutex<bool>,
+    /// When the plugin was last used and asked what to play: phrases without the service's name depend on it.
+    memory: Mutex<Memory>,
+}
+
+impl SoundCloud {
+    fn new(settings: &Map<String, Value>, info: Value) -> Self {
+        let proxy = proxy_of(settings);
+        let client = Client::new(Some(PathBuf::from("client_id.txt")), &proxy);
+        let make_sink: MakeSink = Arc::new(|rate: u32, channels: usize, flags: Arc<Flags>| -> std::io::Result<Box<dyn Sink>> {
+            Ok(Box::new(AplaySink::open(rate, channels, flags)?))
+        });
+        let notify: Notify = Arc::new(earcon::play);
+        let player = Player::new(client, make_sink, notify);
+        // Alice hears through the music when «Джарвис» does not: her requests and the pause button reach the music.
+        alice::watch(player.clone());
+        let this = Self {
+            player,
+            info,
+            events: AtomicU64::new(0),
+            last_event: Mutex::new(String::new()),
+            proxy_set: Mutex::new(!proxy.is_empty()),
+            memory: Mutex::new(Memory::default()),
+        };
+        this.apply(settings, false);
+        this
+    }
+
+    /// Settings from the panel: the proxy, «оригиналы первыми», the plugin's own volume.
+    fn apply(&self, settings: &Map<String, Value>, proxy_too: bool) {
+        if proxy_too {
+            let proxy = proxy_of(settings);
+            match self.player.client().set_proxy(&proxy) {
+                Ok(()) => *self.proxy_set.lock().unwrap() = !proxy.is_empty(),
+                Err(e) => eprintln!("soundcloud: прокси не принят: {e}"),
+            }
+        }
+        let originals = settings.get("originals").and_then(Value::as_str).is_none_or(|v| v != "нет");
+        self.player.client().set_originals(originals);
+        if let Some(profile) = settings.get("profile").and_then(Value::as_str) {
+            self.player.client().set_profile(profile);
+        }
+        let volume = settings.get("volume").and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))).unwrap_or(100);
+        self.player.set_volume(volume.clamp(5, 100) as u32);
+    }
+
+    fn status_text(&self) -> String {
+        let model = self.info["model"].as_str().unwrap_or("неизвестна");
+        format!(
+            "Версия {VERSION}, модель колонки {model}. Событий разговора получено {}, последнее: {}. Прокси {}. {}",
+            self.events.load(Ordering::Relaxed),
+            self.last_event.lock().unwrap().as_str(),
+            if *self.proxy_set.lock().unwrap() { "задан" } else { "не задан" },
+            playing_text(&self.player),
+        )
+    }
+
+    fn event(&self, payload: &Value) {
+        let kind = payload["type"].as_str().unwrap_or("?");
+        eprintln!("soundcloud: событие {payload}");
+        self.events.fetch_add(1, Ordering::Relaxed);
+        *self.last_event.lock().unwrap() = kind.to_owned();
+        match kind {
+            // The music goes down while Jarvis listens, thinks and speaks, and the download waits (its voice
+            // comes over Wi-Fi in small packets and a burst of music breaks it).
+            "dialog.listening" | "dialog.thinking" | "dialog.speaking_start" => {
+                self.player.duck(true);
+                buffer::quiet(true);
+            }
+            "dialog.ended" => {
+                self.player.duck(false);
+                buffer::quiet(false);
+            }
+            _ => {}
+        }
+    }
+
+    /// A phrase the core handed over (it has 2 s): `None` when it is not about SoundCloud.
+    async fn command(&self, phrase: String) -> Result<Value, String> {
+        let mut ctx = self.memory.lock().unwrap().context(self.player.busy());
+        ctx.likes = self.player.client().has_profile();
+        let parsed = voice::parse(&phrase, ctx);
+        // Every phrase, taken or not: whether a phrase reached the plugin at all is the first question when it fails.
+        eprintln!(
+            "soundcloud: фраза «{phrase}» (играет: {}, недавно: {}, ждёт название: {}) → {}",
+            ctx.playing,
+            ctx.recent,
+            ctx.awaiting,
+            parsed.as_ref().map_or_else(|| "не моя".to_owned(), |v| format!("{v:?}"))
+        );
+        let Some(voice) = parsed else { return Ok(Value::Null) };
+        let text = match voice {
+            Voice::SelfTest => {
+                // The plugin is the one in use: a bare «включи X» right after this is SoundCloud too.
+                self.memory.lock().unwrap().used();
+                format!("Rust-плагин SoundCloud на связи. {}", self.status_text())
+            }
+            Voice::PlayWhat if !self.player.resume() => {
+                // The next short phrase is the answer to this question, with or without «включи».
+                self.memory.lock().unwrap().asked();
+                "Что включить в SoundCloud?".to_owned()
+            }
+            Voice::PlayWhat => {
+                self.memory.lock().unwrap().used();
+                "Продолжаю.".to_owned()
+            }
+            Voice::Play { query, kind } => {
+                self.memory.lock().unwrap().used();
+                let slow = format!("Ищу в SoundCloud: {query}.");
+                // Answered here, and the core closes the conversation. Handing the phrase on to the model (0.0.9) kept
+                // the conversation and the ducking open for half a minute, and the model called `play_music` in one try
+                // of three. When it does in time, the plugin takes the running session over (`provider`).
+                search_and_play(self.player.clone(), query, kind.to_owned(), COMMAND_SEARCH_WAIT, &slow).await
+            }
+            Voice::PlayLiked { shuffle } => {
+                self.memory.lock().unwrap().used();
+                let kind = if shuffle { "liked_shuffle" } else { "liked" };
+                search_and_play(self.player.clone(), "моё любимое".to_owned(), kind.to_owned(), COMMAND_SEARCH_WAIT, "Включаю ваше любимое.").await
+            }
+            other => {
+                self.memory.lock().unwrap().used();
+                control(&self.player, &other)
+            }
+        };
+        Ok(Value::String(text))
+    }
+
+    /// A call of the core's music player (`docs/PLUGINS.md` 5.6b). The requests to play search the network, so they
+    /// run on the blocking pool; the core gives them 70 s, the transport and the state 10 s.
+    async fn music(&self, params: Value) -> Result<Value, String> {
+        let op = params["op"].as_str().unwrap_or("").to_owned();
+        let args = params["args"].clone();
+        if !matches!(op.as_str(), "state" | "snapshot") {
+            eprintln!("soundcloud: ядро: music {op} {args}");
+            self.memory.lock().unwrap().used();
+        }
+        let player = self.player.clone();
+        tokio::task::spawn_blocking(move || provider::handle(&player, &op, &args)).await.map_err(|_| "сбой плагина".to_owned())?
+    }
+
+    /// The core's ducking while Jarvis talks: {v: 0.18} during a conversation, {v: 0.95} when the speaker is quiet.
+    fn volume(&self, params: &Value) {
+        let v = params["v"].as_f64().unwrap_or(1.0);
+        self.player.duck(v < 0.5);
+    }
+}
+
+fn clock(ms: u64) -> String {
+    format!("{}:{:02}", ms / 60_000, ms / 1000 % 60)
+}
+
+fn playing_text(player: &Player) -> String {
+    match player.status() {
+        Some(s) if s.running => {
+            let state = if s.paused { "На паузе" } else { "Играет" };
+            format!("{state}: {} ({} из {}), трек {} из {}.", s.name, clock(s.position_ms), clock(s.duration_ms), s.index + 1, s.total)
+        }
+        // The reason is in the log: in words it would be addresses and English.
+        Some(s) if s.error.is_some() => "Не играет: треки не открылись.".to_owned(),
+        Some(_) => "Очередь закончилась.".to_owned(),
+        None => "Ничего не играет.".to_owned(),
+    }
+}
+
+/// Why a request to play did not start anything.
+enum Fail {
+    Nothing,
+    /// What went wrong, in words for the speaker (the details are in the log).
+    Error(String),
+    /// A newer request or a stop came while the search was on its way.
+    Superseded,
+}
+
+/// The state of a call that waits for its search: still waiting, answered «Ищу…» already, search done.
+const WAITING: u8 = 0;
+const ANSWERED: u8 = 1;
+const DONE: u8 = 2;
+
+/// Searches and starts the music (on the thread of the search). The name of the first track.
+fn find_and_start(player: &Arc<Player>, ticket: &Ticket, query: &str, kind: &str) -> Result<String, Fail> {
+    let began = Instant::now();
+    let found = provider::find(player.client(), query, kind);
+    match &found {
+        Ok(f) => eprintln!("soundcloud: поиск «{query}» ({kind}): {} треков за {} мс", f.tracks.len(), began.elapsed().as_millis()),
+        Err(e) => eprintln!("soundcloud: поиск «{query}» ({kind}) не удался: {e}"),
+    }
+    let Found { tracks, radio } = found.map_err(|e| Fail::Error(sc::spoken(e.as_ref())))?;
+    let Some(first) = tracks.first() else { return Err(Fail::Nothing) };
+    let name = first.name();
+    player.start(tracks, ticket, radio).ok_or(Fail::Superseded)?;
+    // The model hears the phrase too and may ask the core for the same a moment later: that takes this over.
+    player.note_quick(query);
+    Ok(name)
+}
+
+/// What is said of how a request for `query` ended.
+fn said(result: Result<Result<String, Fail>, tokio::task::JoinError>, query: &str) -> String {
+    match result {
+        // «Включаю», not «включил»: the first sound is still on its way, and what goes wrong from here on is said
+        // by a sound. Short: in the live mode the model hears the phrase too and names the track itself.
+        Ok(Ok(_)) => "Включаю.".to_owned(),
+        // The words searched for are said back: a name misheard over the music is heard as such.
+        Ok(Err(Fail::Nothing)) => format!("В SoundCloud не нашёл «{query}»."),
+        Ok(Err(Fail::Error(why))) => format!("В SoundCloud не получилось: {why}."),
+        Ok(Err(Fail::Superseded)) => "Отменено: пришёл другой запрос.".to_owned(),
+        Err(_) => "В SoundCloud не получилось: что-то сломалось.".to_owned(),
+    }
+}
+
+/// Finds and plays in a thread of its own, so a slow search still starts the music when it is done, after the call
+/// has been answered. `slow` is what is answered if the search takes longer than `wait`; a search that then finds
+/// nothing, or fails, says so with a sound, because the call that could carry the words is over.
+async fn search_and_play(player: Arc<Player>, query: String, kind: String, wait: Duration, slow: &str) -> String {
+    // Numbered here, in the order the requests came, not when the thread gets to work.
+    let ticket = player.begin();
+    let asked = query.clone();
+    let state = Arc::new(AtomicU8::new(WAITING));
+    let (job_state, job_player) = (state.clone(), player.clone());
+    let mut job = tokio::task::spawn_blocking(move || {
+        let result = find_and_start(&job_player, &ticket, &query, &kind);
+        if job_state.swap(DONE, Ordering::AcqRel) == ANSWERED {
+            match &result {
+                Err(Fail::Nothing) => job_player.notify(Earcon::NotFound),
+                Err(Fail::Error(_)) => job_player.notify(Earcon::Error),
+                _ => {}
+            }
+        }
+        result
+    });
+    match tokio::time::timeout(wait, &mut job).await {
+        Ok(result) => said(result, &asked),
+        // The search may have finished in this very moment: then its result is there to be said.
+        Err(_) if state.compare_exchange(WAITING, ANSWERED, Ordering::AcqRel, Ordering::Acquire).is_ok() => slow.to_owned(),
+        Err(_) => said(job.await, &asked),
+    }
+}
+
+const NOTHING_PLAYS: &str = "Сейчас ничего не играет.";
+
+/// A control (pause, next, ...) and the words that answer it.
+fn control(player: &Player, voice: &Voice) -> String {
+    let answer = |done: bool, text: &str| if done { text.to_owned() } else { NOTHING_PLAYS.to_owned() };
+    match voice {
+        Voice::Pause => answer(player.pause(), "Пауза."),
+        Voice::Resume => answer(player.resume(), "Продолжаю."),
+        Voice::Next => answer(player.skip(1), "Следующий трек."),
+        Voice::Previous => answer(player.skip(-1), "Предыдущий трек."),
+        Voice::Stop => answer(player.stop(), "Остановил."),
+        _ => playing_text(player),
+    }
+}
+
+impl Plugin for SoundCloud {
+    /// No tools of its own: the model plays SoundCloud with the core's `play_music` (source «SoundCloud») and
+    /// controls it with `music_control`; two tools of one kind make the model pick the wrong one.
+    fn tools(&self) -> Vec<Value> {
+        Vec::new()
+    }
+
+    fn configure(&self, settings: Map<String, Value>) {
+        self.apply(&settings, true);
+    }
+
+    fn stop(&self) {
+        self.player.stop();
+    }
+
+    fn request(&self, method: &str, params: Value) -> Response<'_> {
+        match method {
+            // The core hands over the phrase lowercased, without «Джарвис».
+            "command" => Box::pin(self.command(params.as_str().unwrap_or("").to_owned())),
+            "music" => Box::pin(self.music(params)),
+            "volume" => {
+                self.volume(&params);
+                Box::pin(async { Ok(Value::Null) })
+            }
+            "event" => {
+                self.event(&params);
+                Box::pin(async { Ok(Value::Null) })
+            }
+            _ => Box::pin(async { Ok(Value::Null) }),
+        }
+    }
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> std::io::Result<()> {
+    process::serve(|init| {
+        eprintln!("soundcloud {VERSION}: запуск");
+        Ok(Box::new(SoundCloud::new(&init.settings, init.info)))
+    })
+    .await
+}
