@@ -310,13 +310,21 @@ def main():
     print(f"     {answer}")
     check("Событий разговора получено 5" in answer, "the test phrase tells the state and counts the dialog events")
 
+    # «Подробный журнал»: only then do the phrases that are not the plugin's go to the log.
+    p.send({"method": "configure", "params": {"proxy": "", "originals": "да", "volume": 100, "profile": "", "verbose_log": True}})
+    p.read()
+    answer, _ = p.say("какая погода завтра")
+    check(answer is None, "not ours with the verbose log either")
+
     p.send({"method": "shutdown"})
     time.sleep(1)
     p.proc.stdin.close()
     p.proc.wait(timeout=30)
     p.log.close()
     log = (ROOT / "protocol-test.log").read_text(encoding="utf-8", errors="replace")
-    check("фраза «который час»" in log and "→ не моя" in log, "every phrase is in the log, the ones not taken too")
+    check("фраза «который час»" not in log, "a phrase that is not the plugin's stays out of the log by default")
+    check("фраза «какая погода завтра»" in log and "→ не моя" in log, "with «Подробный журнал» every phrase is in the log")
+    check("ключ доступа готов за" in log, "the client_id is fetched at the start, before the first request")
     check("ядро: music play" in log, "the core's requests are in the log")
     check("Алиса: Pause → сделано" in log and "кнопка: пауза" in log, "Alice's stop (a pause) and the button are in the log")
     check("Алиса продолжила свою музыку вслед за нашей" in log, "Alice's music resumed by the button is put back on pause")

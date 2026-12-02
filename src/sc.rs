@@ -90,6 +90,19 @@ pub fn spoken(e: &(dyn std::error::Error + 'static)) -> String {
 
 /// How many pages of a profile's likes are read (50 likes each).
 const LIKE_PAGES: usize = 4;
+/// How many of the owner's likes «моё любимое» plays (the newest first).
+pub const LIKES_MAX: usize = 200;
+/// How long the likes read are played again without asking SoundCloud: «моё любимое» starts at once, and a like
+/// added a moment ago shows up within this.
+const LIKES_FRESH: Duration = Duration::from_secs(10 * 60);
+
+/// The likes last read: whose (the profile's link), when, the profile's name and the tracks.
+struct LikesCache {
+    link: String,
+    at: Instant,
+    name: String,
+    tracks: Vec<Track>,
+}
 
 /// A profile as the link SoundCloud resolves, «https://soundcloud.com/name», whatever page of it was given; a bare
 /// name too. `None` for nothing or for words that cannot be a name.
@@ -374,6 +387,8 @@ pub struct Client {
     originals: Arc<AtomicBool>,
     /// The owner's profile, whose likes «моё любимое» plays.
     profile: Arc<Mutex<String>>,
+    /// Its likes, read in the background at the start and kept for `LIKES_FRESH`.
+    likes_cache: Arc<Mutex<Option<LikesCache>>>,
 }
 
 impl Client {
@@ -398,6 +413,7 @@ impl Client {
             dead: Arc::new(Mutex::new(HashSet::new())),
             originals: Arc::new(AtomicBool::new(true)),
             profile: Arc::new(Mutex::new(String::new())),
+            likes_cache: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -589,15 +605,49 @@ impl Client {
         Ok((name, playable))
     }
 
-    /// The likes of the profile in the plugin's settings (see `likes`).
-    pub fn my_likes(&self, max: usize) -> Res<(String, Vec<Track>)> {
+    /// The likes of the profile in the plugin's settings (see `likes`), up to `LIKES_MAX`: the ones read less than
+    /// `LIKES_FRESH` ago if there are, else read anew and kept.
+    pub fn my_likes(&self) -> Res<(String, Vec<Track>)> {
         let profile = self.profile.lock().unwrap().clone();
-        self.likes(&profile, max)
+        let link = profile_link(&profile).unwrap_or_default();
+        if let Some(c) = self.likes_cache.lock().unwrap().as_ref().filter(|c| c.link == link && c.at.elapsed() < LIKES_FRESH) {
+            return Ok((c.name.clone(), c.tracks.clone()));
+        }
+        let (name, tracks) = self.likes(&profile, LIKES_MAX)?;
+        *self.likes_cache.lock().unwrap() = Some(LikesCache { link, at: Instant::now(), name: name.clone(), tracks: tracks.clone() });
+        Ok((name, tracks))
     }
 
-    /// The profile «моё любимое» plays the likes of; "" for none.
+    /// The profile «моё любимое» plays the likes of; "" for none. Another profile (not another spelling of the same
+    /// one) forgets the likes read.
     pub fn set_profile(&self, profile: &str) {
-        *self.profile.lock().unwrap() = profile.trim().to_owned();
+        let profile = profile.trim().to_owned();
+        let mut current = self.profile.lock().unwrap();
+        if profile_link(&current) != profile_link(&profile) {
+            *self.likes_cache.lock().unwrap() = None;
+        }
+        *current = profile;
+    }
+
+    /// Gets ready before the first request, so it does not wait: the client_id (read from the site, seconds on a slow
+    /// network: the first «включи» after an install waited 11 s) and the profile's likes. Blocks; run it on a thread
+    /// of its own. Failures only go to the log: the first request tries again.
+    pub fn warm_up(&self) {
+        let started = Instant::now();
+        match self.client_id(None) {
+            Ok(_) => eprintln!("soundcloud: ключ доступа готов за {} мс", started.elapsed().as_millis()),
+            Err(e) => {
+                eprintln!("soundcloud: ключ доступа заранее не получен: {e}");
+                return;
+            }
+        }
+        if self.has_profile() {
+            let started = Instant::now();
+            match self.my_likes() {
+                Ok((name, tracks)) => eprintln!("soundcloud: лайки {name} готовы заранее: {} за {} мс", tracks.len(), started.elapsed().as_millis()),
+                Err(e) => eprintln!("soundcloud: лайки заранее не получены: {e}"),
+            }
+        }
     }
 
     /// A profile is set in the settings.
@@ -1093,6 +1143,21 @@ mod tests {
         assert_eq!(find_client_id(js).as_deref(), Some("AbCdEfGhIjKlMnOpQrStUvWxYz012345"));
         assert_eq!(find_client_id("client_id:\"short\""), None);
         assert_eq!(app_version("<script>window.__sc_version=\"1761234567\";</script>").as_deref(), Some("1761234567"));
+    }
+
+    #[test]
+    fn the_likes_read_are_kept_for_their_profile() {
+        let c = Client::new(None, "");
+        c.set_profile("https://soundcloud.com/name/likes");
+        let kept = LikesCache { link: "https://soundcloud.com/name".into(), at: Instant::now(), name: "Name".into(), tracks: vec![Track::from_id(7)] };
+        *c.likes_cache.lock().unwrap() = Some(kept);
+        // Fresh and the same profile: no network asked (none in this test).
+        let (name, tracks) = c.my_likes().unwrap();
+        assert_eq!((name.as_str(), tracks.len()), ("Name", 1));
+        c.set_profile("name");
+        assert!(c.likes_cache.lock().unwrap().is_some(), "another spelling of the same profile keeps them");
+        c.set_profile("other");
+        assert!(c.likes_cache.lock().unwrap().is_none(), "another profile: read again");
     }
 
     #[test]

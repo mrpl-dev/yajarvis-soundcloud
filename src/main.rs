@@ -11,7 +11,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU8, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -47,6 +47,10 @@ struct SoundCloud {
     proxy_set: Mutex<bool>,
     /// When the plugin was last used and asked what to play: phrases without the service's name depend on it.
     memory: Mutex<Memory>,
+    /// «Подробный журнал»: every phrase the core hands over and every dialog event go to the log, not only the
+    /// phrases the plugin takes. Off by default: the log is attached to bug reports, and what is said to Jarvis
+    /// about other things is none of the plugin's business.
+    verbose: AtomicBool,
 }
 
 impl SoundCloud {
@@ -67,6 +71,7 @@ impl SoundCloud {
             last_event: Mutex::new(String::new()),
             proxy_set: Mutex::new(!proxy.is_empty()),
             memory: Mutex::new(Memory::default()),
+            verbose: AtomicBool::new(false),
         };
         this.apply(settings, false);
         this
@@ -88,6 +93,13 @@ impl SoundCloud {
         }
         let volume = settings.get("volume").and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))).unwrap_or(100);
         self.player.set_volume(volume.clamp(5, 100) as u32);
+        let verbose = settings.get("verbose_log").is_some_and(|v| v.as_bool().unwrap_or_else(|| v.as_str().is_some_and(|s| matches!(s.trim(), "да" | "true" | "1"))));
+        self.verbose.store(verbose, Ordering::Release);
+        // The client_id and the likes are fetched now, not by the first request: after a start or new settings.
+        let client = self.player.client().clone();
+        if let Err(e) = std::thread::Builder::new().name("sc-warm-up".into()).spawn(move || client.warm_up()) {
+            eprintln!("soundcloud: нет потока для подготовки: {e}");
+        }
     }
 
     fn status_text(&self) -> String {
@@ -103,7 +115,9 @@ impl SoundCloud {
 
     fn event(&self, payload: &Value) {
         let kind = payload["type"].as_str().unwrap_or("?");
-        eprintln!("soundcloud: событие {payload}");
+        if self.verbose.load(Ordering::Acquire) {
+            eprintln!("soundcloud: событие {payload}");
+        }
         self.events.fetch_add(1, Ordering::Relaxed);
         *self.last_event.lock().unwrap() = kind.to_owned();
         match kind {
@@ -126,14 +140,17 @@ impl SoundCloud {
         let mut ctx = self.memory.lock().unwrap().context(self.player.busy());
         ctx.likes = self.player.client().has_profile();
         let parsed = voice::parse(&phrase, ctx);
-        // Every phrase, taken or not: whether a phrase reached the plugin at all is the first question when it fails.
-        eprintln!(
-            "soundcloud: фраза «{phrase}» (играет: {}, недавно: {}, ждёт название: {}) → {}",
-            ctx.playing,
-            ctx.recent,
-            ctx.awaiting,
-            parsed.as_ref().map_or_else(|| "не моя".to_owned(), |v| format!("{v:?}"))
-        );
+        // The phrases the plugin takes; with «Подробный журнал» every phrase, taken or not: whether a phrase reached
+        // the plugin at all is the first question when it fails.
+        if parsed.is_some() || self.verbose.load(Ordering::Acquire) {
+            eprintln!(
+                "soundcloud: фраза «{phrase}» (играет: {}, недавно: {}, ждёт название: {}) → {}",
+                ctx.playing,
+                ctx.recent,
+                ctx.awaiting,
+                parsed.as_ref().map_or_else(|| "не моя".to_owned(), |v| format!("{v:?}"))
+            );
+        }
         let Some(voice) = parsed else { return Ok(Value::Null) };
         let text = match voice {
             Voice::SelfTest => {

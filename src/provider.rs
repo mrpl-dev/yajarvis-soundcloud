@@ -30,14 +30,11 @@ pub struct Found {
     pub radio: Radio,
 }
 
-/// How many of the owner's likes «моё любимое» plays (the newest first).
-const MAX_LIKES: usize = 200;
-
 /// What to play for a request: a link, an album, a playlist, an artist, tracks by their name, or the owner's likes
 /// (`kind` "liked" / "liked_shuffle").
 pub fn find(client: &Client, query: &str, kind: &str) -> Res<Found> {
     if kind == "liked" || kind == "liked_shuffle" {
-        let (name, mut tracks) = client.my_likes(MAX_LIKES)?;
+        let (name, mut tracks) = client.my_likes()?;
         eprintln!("soundcloud: любимое {name}: {} треков{}", tracks.len(), if kind == "liked_shuffle" { " вперемешку" } else { "" });
         if kind == "liked_shuffle" {
             pick::shuffle(&mut tracks);
