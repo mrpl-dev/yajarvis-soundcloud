@@ -87,6 +87,17 @@ def check(ok, what):
 check.failed = 0
 
 
+def eventually(cond, secs=20, step=0.5):
+    """`cond()` until it is true or `secs` pass: SoundCloud answers in half a second or in eight, a fixed pause fails
+    on a slow evening. The last value of `cond()`."""
+    end = time.time() + secs
+    while True:
+        value = cond()
+        if value or time.time() > end:
+            return value
+        time.sleep(step)
+
+
 def status_of(p):
     """What the plugin says to «что сейчас играет» while it plays."""
     answer, _ = p.say("саундклауд что играет")
@@ -116,8 +127,7 @@ def main():
     p.music("stop")
 
     # --- The core's music player.
-    reply, _ = p.music("state")
-    check(reply["result"]["state"]["active"] is False, "idle: the source is not active (the core stops asking)")
+    check(eventually(lambda: p.music("state")[0]["result"]["state"]["active"] is False), "idle: the source is not active (the core stops asking)")
 
     reply, secs = p.music("play", query="тбили")
     res = reply.get("result", {})
@@ -126,7 +136,7 @@ def main():
           "play answers with the track and a playing, active state")
     check(res.get("value", {}).get("ID", "").startswith("sc:") and secs < 10, "the track's id is ours, the answer comes in seconds")
 
-    time.sleep(5)
+    eventually(lambda: p.music("state")[0]["result"]["state"]["pos"] > 0)
     reply, _ = p.music("state")
     st = reply["result"]["state"]
     print(f"     state -> {st}")
@@ -156,13 +166,11 @@ def main():
 
     reply, _ = p.music("next")
     check(reply["result"]["value"] is True, "next")
-    time.sleep(3)
-    status = status_of(p)
+    status = eventually(lambda: (lambda s: s if "трек 2 из" in s else "")(status_of(p))) or status_of(p)
     print(f"     after next: {status}")
     check("трек 2 из" in status, "next moved to track 2")
     p.music("prev")
-    time.sleep(3)
-    check("трек 1 из" in status_of(p), "prev moved back to track 1")
+    check(eventually(lambda: "трек 1 из" in status_of(p)), "prev moved back to track 1")
 
     reply, _ = p.music("repeat", on=True)
     check(reply["result"]["value"] is True and reply["result"]["state"]["repeat"] is True, "repeat on")
@@ -204,8 +212,7 @@ def main():
     answer, secs = p.say("включи моё любимое")
     print(f"     «включи моё любимое» -> {answer!r} in {secs:.1f} s")
     check(answer in ("Включаю.", "Включаю ваше любимое."), "a profile set: «включи моё любимое» without the service's name")
-    time.sleep(4)
-    check(status_of(p).startswith("Играет"), "the likes play")
+    check(eventually(lambda: status_of(p).startswith("Играет")), "the likes play")
     p.music("stop")
 
     reply, _ = p.music("play", query="zzzzqqqqxxxx9876543210notatrack")
@@ -217,7 +224,7 @@ def main():
     print(f"     voice play -> {answer!r} in {secs:.1f} s")
     check(answer == "Включаю." or (answer or "").startswith("Ищу в SoundCloud:"), "a short answer, and the conversation is closed (no passthrough)")
     check(secs < 2, "«включи на Sound Cloud Тбили» within the 2 s of a command")
-    time.sleep(4)
+    eventually(lambda: p.music("state")[0]["result"]["state"]["playing"])
     before = p.music("state")[0]["result"]["state"]
     check(before["playing"] is True, "music started by a phrase shows in the state the core asks for")
     # The model heard the phrase too and asks the core for the same: taken over, not started again.
