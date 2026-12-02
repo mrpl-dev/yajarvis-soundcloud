@@ -215,6 +215,17 @@ def main():
     check(eventually(lambda: status_of(p).startswith("Играет")), "the likes play")
     p.music("stop")
 
+    # «Мой плейлист …»: the profile's own playlist first (Flume's open album «Palaces», said in Russian).
+    p.send({"method": "configure", "params": {"proxy": "", "originals": "да", "volume": 100, "profile": "flume"}})
+    p.read()
+    reply, secs = p.music("play_playlist", query="паласес", shuffle=False, queue=False)
+    print(f"     play_playlist «паласес» -> {reply.get('result', reply).get('value', {}).get('Title')!r} in {secs:.1f} s")
+    check(reply.get("result", {}).get("state", {}).get("playing") is True, "the core's play_playlist plays the profile's playlist")
+    p.music("stop")
+    answer, _ = p.say("саундклауд мой плейлист паласес")
+    check(answer in ("Включаю.", "Ищу в SoundCloud: паласес."), f"«саундклауд мой плейлист паласес» -> {answer!r}")
+    p.music("stop")
+
     reply, _ = p.music("play", query="zzzzqqqqxxxx9876543210notatrack")
     print(f"     nothing -> {reply}")
     check("ничего не нашлось" in reply.get("error", "") and "http" not in reply.get("error", ""), "an empty search is an error in words, no address")
@@ -262,6 +273,15 @@ def main():
     check(secs < 2, "«включи похожее» within the 2 s of a command")
     answer, _ = p.say("повтори")
     check(answer is None, "«повтори» alone is not ours (the model repeats what it said)")
+
+    # The next track is opened ahead, in the last 20 s of the current one: it starts without a pause.
+    st = p.music("state")[0]["result"]["state"]
+    snap = p.music("snapshot")[0]["result"]["value"]
+    first_id, dur = st["cur"]["ID"], snap["dur"]
+    p.music("seek", delta=max(dur - 25, 0), abs=True)
+    check(eventually(lambda: p.music("state")[0]["result"]["state"]["cur"]["ID"] != first_id, secs=45), "the queue went on to the next track")
+    time.sleep(2)
+
     answer, _ = p.say("останови музыку")
     check(answer == "Остановил.", "«останови музыку»")
     answer, _ = p.say("пауза")
@@ -346,6 +366,13 @@ def main():
     check("фраза «который час»" not in log, "a phrase that is not the plugin's stays out of the log by default")
     check("фраза «какая погода завтра»" in log and "→ не моя" in log, "with «Подробный журнал» every phrase is in the log")
     check("ключ доступа готов за" in log, "the client_id is fetched at the start, before the first request")
+    check("плейлист профиля «Palaces»" in log, "«паласес» is the profile's «Palaces», not «Palaces (The Remixes …)»")
+    check("(открыт заранее)" in log and "(заранее)" in log, "the next track was opened ahead and started from that stream")
+    import re
+    waits = [int(m) for m in re.findall(r"звук через (\d+) мс", log)]
+    ahead_waits = [int(m) for m in re.findall(r"\(открыт заранее\)\n(?:[^\n]*\n){0,3}?player: звук через (\d+) мс", log)]
+    print(f"     first sound after a track starts: {sorted(waits)[:3]}…{sorted(waits)[-3:]} ms; opened ahead: {ahead_waits} ms")
+    check(ahead_waits and max(ahead_waits) < 400, "a track opened ahead sounds within 0.4 s")
     check("ядро: music play" in log, "the core's requests are in the log")
     check("Алиса: Pause → сделано" in log and "кнопка: пауза" in log, "Alice's stop (a pause) and the button are in the log")
     check("Алиса продолжила свою музыку вслед за нашей" in log, "Alice's music resumed by the button is put back on pause")

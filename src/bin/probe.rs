@@ -3,6 +3,7 @@
 //!   probe net                              does soundcloud.com / api-v2 answer (through SC_PROXY, when set)
 //!   probe search <phrase>                  playable tracks for the phrase, originals first
 //!   probe likes <profile link or name>     the liked tracks of an open profile
+//!   probe playlists <profile> [name]       its open playlists, and the one a name picks
 //!   probe related <phrase>                 the first hit of the search and the tracks SoundCloud calls related to it
 //!   probe resolve <link>                   a track / playlist / user link
 //!   probe stream <phrase or link> [--bytes N] [--from-ms MS] [--save FILE]
@@ -38,6 +39,7 @@ fn main() {
         Some("resolve") if args.len() > 1 => resolve(&Client::new(cache, &proxy), &args[1]),
         Some("related") if args.len() > 1 => related(&Client::new(cache, &proxy), &args[1..].join(" ")),
         Some("likes") if args.len() > 1 => likes(&Client::new(cache, &proxy), &args[1]),
+        Some("playlists") if args.len() > 1 => playlists(&Client::new(cache, &proxy), &args[1], &args[2..].join(" ")),
         Some("stream") if args.len() > 1 => stream(&Client::new(cache, &proxy), &args[1..]),
         Some("play") if args.len() > 1 => play(&Client::new(cache, &proxy), &args[1..]),
         _ => {
@@ -81,6 +83,27 @@ fn likes(client: &Client, profile: &str) -> soundcloud_plugin::Res<()> {
     let (name, tracks) = client.likes(profile, 200)?;
     println!("likes of {name}: {} ms", started.elapsed().as_millis());
     show(&tracks, 10);
+    Ok(())
+}
+
+/// The open playlists of a profile and, for a name, the one «мой плейлист …» would play.
+fn playlists(client: &Client, profile: &str, name: &str) -> soundcloud_plugin::Res<()> {
+    client.set_profile(profile);
+    let started = Instant::now();
+    let list = client.my_playlists()?;
+    println!("playlists: {} in {} ms", list.len(), started.elapsed().as_millis());
+    for (id, title) in list.iter().take(15) {
+        println!("  {id}  {title}");
+    }
+    if !name.is_empty() {
+        match client.my_playlist(name)? {
+            Some((title, tracks)) => {
+                println!("«{name}» → «{title}»");
+                show(&tracks, 5);
+            }
+            None => println!("«{name}» → no playlist of the profile"),
+        }
+    }
     Ok(())
 }
 
@@ -237,7 +260,7 @@ fn play(client: &Client, args: &[String]) -> soundcloud_plugin::Res<()> {
         }
     };
     let started = Instant::now();
-    let outcome = play_track(client, track, &flags, &open, from_ms);
+    let outcome = play_track(client, track, &flags, &open, from_ms, None);
     let at = flags.position_ms.load(Ordering::Acquire);
     let how = match outcome {
         Outcome::Finished => "finished".to_owned(),

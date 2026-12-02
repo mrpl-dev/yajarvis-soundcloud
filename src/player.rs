@@ -24,7 +24,7 @@ use crate::{
     audio::{Flags, Outcome, Sink},
     earcon::Earcon,
     playback::play_track,
-    sc::{Client, Track},
+    sc::{Client, Opened, Track},
 };
 
 /// Makes the output for a stream of `rate` Hz and `channels` channels; the flags are the session's own (the output
@@ -506,24 +506,82 @@ fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
     payload.downcast_ref::<&str>().map(|s| (*s).to_owned()).or_else(|| payload.downcast_ref::<String>().cloned()).unwrap_or_else(|| "unknown".to_owned())
 }
 
+/// The next track is opened this long before the current one ends, so it starts without a pause.
+const AHEAD_MS: u64 = 20_000;
+
+/// The next track's stream opened ahead: the track's id and the stream.
+type Ahead = Arc<Mutex<Option<(u64, Opened)>>>;
+
+/// While the track at `index` plays, opens the one after it once the current one is within `AHEAD_MS` of its end
+/// (at once for a short one), into `ahead` for `run_queue` to take when it gets there. Gives up when the queue
+/// moves elsewhere, ends, or repeats the track. Between tracks there was a second or more of silence: the stream's
+/// address, its list of segments and the first of them were fetched only when the next track was due.
+fn spawn_ahead(client: &Client, session: &Arc<Session>, ahead: &Ahead, index: usize, duration_ms: u64) {
+    if duration_ms == 0 {
+        return;
+    }
+    let (client, watched, ahead) = (client.clone(), session.clone(), ahead.clone());
+    let spawned = thread::Builder::new().name("sc-ahead".into()).spawn(move || loop {
+        thread::sleep(Duration::from_millis(500));
+        let next = {
+            let q = watched.queue.lock().unwrap();
+            if q.retired || !q.running || q.index != index || q.repeat {
+                return;
+            }
+            if watched.flags.position_ms.load(Ordering::Acquire) + AHEAD_MS < duration_ms {
+                continue;
+            }
+            match q.tracks.get(index + 1) {
+                Some(t) => t.clone(),
+                // The radio is bringing more: wait for them.
+                None if q.filling => continue,
+                None => return,
+            }
+        };
+        match client.open_ahead(&next) {
+            Ok(opened) => *ahead.lock().unwrap() = Some((next.id, opened)),
+            Err(e) => eprintln!("player: «{}» заранее не открылся: {e}", next.name()),
+        }
+        return;
+    });
+    if let Err(e) = spawned {
+        eprintln!("player: no thread to open the next track ahead: {e}");
+    }
+}
+
 fn run_queue(client: &Client, make_sink: &MakeSink, notify: &Notify, session: &Arc<Session>) {
     let flags = &session.flags;
-    let open = |rate: u32, channels: usize| make_sink(rate, channels, flags.clone());
+    // When the current track began: the first sound of it is logged with how long it took (the pause between
+    // tracks).
+    let began: Mutex<Option<Instant>> = Mutex::new(None);
+    let open = |rate: u32, channels: usize| {
+        if let Some(at) = began.lock().unwrap().take() {
+            eprintln!("player: звук через {} мс", at.elapsed().as_millis());
+        }
+        make_sink(rate, channels, flags.clone())
+    };
+    let ahead: Ahead = Arc::new(Mutex::new(None));
     let mut fails = 0;
     loop {
-        let track = {
+        let (track, index) = {
             let q = session.queue.lock().unwrap();
             if q.retired {
                 break;
             }
             match q.tracks.get(q.index) {
-                Some(t) => t.clone(),
+                Some(t) => (t.clone(), q.index),
                 None => break,
             }
         };
-        eprintln!("player: {}", track.name());
+        // The stream opened ahead, if it is this track's; another one (the queue moved) is dropped and its
+        // download stops.
+        let ready = ahead.lock().unwrap().take().filter(|(id, _)| *id == track.id).map(|(_, opened)| opened);
+        eprintln!("player: {}{}", track.name(), if ready.is_some() { " (открыт заранее)" } else { "" });
+        spawn_ahead(client, session, &ahead, index, track.duration.unwrap_or(0));
+        *began.lock().unwrap() = Some(Instant::now());
         // A bad stretch of a stream can break the decoder: that is one failed track, not the end of the plugin.
-        let outcome = panic::catch_unwind(AssertUnwindSafe(|| play_track(client, &track, flags, &open, 0)))
+        let (playing, opening) = (&track, &open);
+        let outcome = panic::catch_unwind(AssertUnwindSafe(move || play_track(client, playing, flags, opening, 0, ready)))
             .unwrap_or_else(|payload| Outcome::Failed(format!("сбой декодера: {}", panic_text(payload.as_ref()))));
         let mut q = session.queue.lock().unwrap();
         // A stop or a newer request came while the track played, or while it was being opened or played out.

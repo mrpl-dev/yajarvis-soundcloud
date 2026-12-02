@@ -5,21 +5,26 @@ use std::sync::atomic::Ordering;
 
 use crate::{
     audio::{self, Flags, OpenSink, Outcome},
-    sc::{Client, Track},
+    sc::{Client, Opened, Track},
 };
 
 /// A broken download is resumed this many times in a row (the count starts over when the sound goes on).
 const RESUMES: u32 = 3;
 
-/// Plays `track` from `start_ms` until it ends, is stopped, or fails for good.
-pub fn play_track(client: &Client, track: &Track, flags: &Flags, open: OpenSink, start_ms: u64) -> Outcome {
+/// Plays `track` from `start_ms` until it ends, is stopped, or fails for good. `ready`: its stream opened ahead
+/// (`Client::open_ahead`), used when the track starts from the beginning.
+pub fn play_track(client: &Client, track: &Track, flags: &Flags, open: OpenSink, start_ms: u64, mut ready: Option<Opened>) -> Outcome {
     let duration = track.duration.unwrap_or(0);
     let (mut target, mut resumes) = (start_ms, 0u32);
     loop {
         if flags.stop.load(Ordering::Acquire) {
             return Outcome::Stopped;
         }
-        let (reader, kind, started) = match client.open_from(track, target) {
+        let opened = match ready.take().filter(|_| target == 0) {
+            Some(opened) => Ok(opened),
+            None => client.open_from(track, target),
+        };
+        let (reader, kind, started) = match opened {
             Ok(opened) => opened,
             Err(e) => return Outcome::Failed(e.to_string()),
         };

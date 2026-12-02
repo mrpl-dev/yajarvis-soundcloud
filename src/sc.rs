@@ -125,6 +125,9 @@ pub fn profile_link(profile: &str) -> Option<String> {
     Some(format!("https://soundcloud.com/{name}"))
 }
 
+/// A track's stream as opened: the reader, its container, and where its sound starts (ms).
+pub type Opened = (Box<dyn Read + Send + Sync>, Kind, u64);
+
 /// A name as it is compared: lowercase letters and digits only («Кто ТАМ?» is «ктотам»).
 fn plain_name(s: &str) -> String {
     s.to_lowercase().replace('ё', "е").chars().filter(|c| c.is_alphanumeric()).collect()
@@ -389,6 +392,8 @@ pub struct Client {
     profile: Arc<Mutex<String>>,
     /// Its likes, read in the background at the start and kept for `LIKES_FRESH`.
     likes_cache: Arc<Mutex<Option<LikesCache>>>,
+    /// Its playlists (the profile's link, when, (id, title)), kept the same way.
+    playlists_cache: Arc<Mutex<Option<(String, Instant, Vec<(u64, String)>)>>>,
 }
 
 impl Client {
@@ -414,6 +419,7 @@ impl Client {
             originals: Arc::new(AtomicBool::new(true)),
             profile: Arc::new(Mutex::new(String::new())),
             likes_cache: Arc::new(Mutex::new(None)),
+            playlists_cache: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -558,19 +564,7 @@ impl Client {
     /// the profile («https://soundcloud.com/name», with or without a page after it) or its name. SoundCloud shows
     /// the likes of an open profile to anyone; a closed one gives an error. The profile's name comes first.
     pub fn likes(&self, profile: &str, max: usize) -> Res<(String, Vec<Track>)> {
-        let link = profile_link(profile).ok_or_else(|| ScError::Profile("в настройках плагина не указан профиль SoundCloud".into()))?;
-        let user = match self.api("/resolve", &[("url", link.as_str())]) {
-            Ok(user) => user,
-            Err(e) if e.downcast_ref::<ScError>().is_some_and(|e| matches!(e, ScError::Http { status: 404, .. })) => {
-                return Err(ScError::Profile("профиль из настроек плагина в SoundCloud не найден".into()).into());
-            }
-            Err(e) => return Err(e),
-        };
-        if user.get("kind").and_then(Value::as_str) != Some("user") {
-            return Err(ScError::Profile("в настройках плагина ссылка не на профиль SoundCloud".into()).into());
-        }
-        let id = user.get("id").and_then(Value::as_u64).ok_or("профиль без номера")?;
-        let name = user.get("username").and_then(Value::as_str).unwrap_or("").to_owned();
+        let (id, name) = self.profile_user(profile)?;
         let mut tracks: Vec<Track> = Vec::new();
         let mut next = Some(format!("/users/{id}/track_likes"));
         // A page is 50 likes; a few pages are enough to play for hours, and each takes a moment.
@@ -605,6 +599,59 @@ impl Client {
         Ok((name, playable))
     }
 
+    /// The account behind a profile link or name: its number and name. A missing or wrong profile is said in words.
+    fn profile_user(&self, profile: &str) -> Res<(u64, String)> {
+        let link = profile_link(profile).ok_or_else(|| ScError::Profile("в настройках плагина не указан профиль SoundCloud".into()))?;
+        let user = match self.api("/resolve", &[("url", link.as_str())]) {
+            Ok(user) => user,
+            Err(e) if e.downcast_ref::<ScError>().is_some_and(|e| matches!(e, ScError::Http { status: 404, .. })) => {
+                return Err(ScError::Profile("профиль из настроек плагина в SoundCloud не найден".into()).into());
+            }
+            Err(e) => return Err(e),
+        };
+        if user.get("kind").and_then(Value::as_str) != Some("user") {
+            return Err(ScError::Profile("в настройках плагина ссылка не на профиль SoundCloud".into()).into());
+        }
+        let id = user.get("id").and_then(Value::as_u64).ok_or("профиль без номера")?;
+        let name = user.get("username").and_then(Value::as_str).unwrap_or("").to_owned();
+        Ok((id, name))
+    }
+
+    /// The open playlists and albums of the profile in the settings, (id, title), newest first; kept for
+    /// `LIKES_FRESH` like the likes. Private ones are not shown without a login.
+    pub fn my_playlists(&self) -> Res<Vec<(u64, String)>> {
+        let profile = self.profile.lock().unwrap().clone();
+        let link = profile_link(&profile).unwrap_or_default();
+        if let Some((kept, at, list)) = self.playlists_cache.lock().unwrap().as_ref() {
+            if *kept == link && at.elapsed() < LIKES_FRESH {
+                return Ok(list.clone());
+            }
+        }
+        let (id, name) = self.profile_user(&profile)?;
+        let v = self.api(&format!("/users/{id}/playlists"), &[("limit", "50")])?;
+        let list: Vec<(u64, String)> = v
+            .get("collection")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|p| Some((p.get("id")?.as_u64()?, p.get("title")?.as_str()?.to_owned())))
+            .collect();
+        eprintln!("soundcloud: плейлисты {name}: {}", list.len());
+        *self.playlists_cache.lock().unwrap() = Some((link, Instant::now(), list.clone()));
+        Ok(list)
+    }
+
+    /// The tracks of the profile's own playlist `query` names (see `pick::named`), with its title; `None` when none
+    /// of its playlists is named so.
+    pub fn my_playlist(&self, query: &str) -> Res<Option<(String, Vec<Track>)>> {
+        let list = self.my_playlists()?;
+        let titles: Vec<&str> = list.iter().map(|(_, t)| t.as_str()).collect();
+        let Some(i) = crate::pick::named(query, &titles) else { return Ok(None) };
+        let (id, title) = &list[i];
+        let tracks: Vec<Track> = self.playlist(*id)?.into_iter().filter(|t| t.transcoding().is_some()).collect();
+        Ok(Some((title.clone(), tracks)))
+    }
+
     /// The likes of the profile in the plugin's settings (see `likes`), up to `LIKES_MAX`: the ones read less than
     /// `LIKES_FRESH` ago if there are, else read anew and kept.
     pub fn my_likes(&self) -> Res<(String, Vec<Track>)> {
@@ -625,6 +672,7 @@ impl Client {
         let mut current = self.profile.lock().unwrap();
         if profile_link(&current) != profile_link(&profile) {
             *self.likes_cache.lock().unwrap() = None;
+            *self.playlists_cache.lock().unwrap() = None;
         }
         *current = profile;
     }
@@ -646,6 +694,9 @@ impl Client {
             match self.my_likes() {
                 Ok((name, tracks)) => eprintln!("soundcloud: лайки {name} готовы заранее: {} за {} мс", tracks.len(), started.elapsed().as_millis()),
                 Err(e) => eprintln!("soundcloud: лайки заранее не получены: {e}"),
+            }
+            if let Err(e) = self.my_playlists() {
+                eprintln!("soundcloud: плейлисты заранее не получены: {e}");
             }
         }
     }
@@ -789,9 +840,20 @@ impl Client {
         self.open_from(track, 0).map(|(r, k, _)| (r, k))
     }
 
+    /// The track opened from its start with its download begun at once: the next track of a queue, made ready while
+    /// the current one plays, so it starts without a pause.
+    pub fn open_ahead(&self, track: &Track) -> Res<Opened> {
+        self.open_inner(track, 0, true)
+    }
+
     /// Like `open`, but an HLS stream starts at the segment holding `start_ms` (not downloaded from the
     /// beginning); the third value is where its sound starts (ms; 0 for a progressive file, which starts at 0).
-    pub fn open_from(&self, track: &Track, start_ms: u64) -> Res<(Box<dyn Read + Send + Sync>, Kind, u64)> {
+    pub fn open_from(&self, track: &Track, start_ms: u64) -> Res<Opened> {
+        self.open_inner(track, start_ms, false)
+    }
+
+    /// `open_from`; `eager`: the download starts now, not on the first read.
+    fn open_inner(&self, track: &Track, start_ms: u64, eager: bool) -> Res<Opened> {
         let mut errors = Vec::new();
         let label = |t: &Transcoding| format!("{} {}", t.format.protocol, t.format.mime_type);
         let mut candidates = track.candidates();
@@ -804,8 +866,12 @@ impl Client {
             let name = label(t);
             match self.open_one(track, t, start_ms) {
                 Ok((reader, started)) => {
-                    eprintln!("stream: {name}");
-                    return Ok((Box::new(Buffered::new(reader)), kind, started));
+                    eprintln!("stream: {name}{}", if eager { " (заранее)" } else { "" });
+                    let mut buffered = Buffered::new(reader);
+                    if eager {
+                        buffered.begin();
+                    }
+                    return Ok((Box::new(buffered), kind, started));
                 }
                 Err(e) => {
                     let e = e.to_string();

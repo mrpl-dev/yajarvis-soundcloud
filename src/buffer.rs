@@ -73,6 +73,11 @@ impl Buffered {
         Self { inner, pending: Some(source) }
     }
 
+    /// Starts the download now, not on the first read: the next track is fetched while the current one plays.
+    pub fn begin(&mut self) {
+        self.start();
+    }
+
     fn start(&mut self) {
         let Some(mut source) = self.pending.take() else { return };
         let filler = self.inner.clone();

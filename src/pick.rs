@@ -108,7 +108,11 @@ struct Hay {
 impl Hay {
     fn of(t: &Track) -> Hay {
         let author = t.user.as_ref().map(|u| u.username.as_str()).unwrap_or("");
-        let words = words(&format!("{} {author}", t.title));
+        Hay::of_text(&format!("{} {author}", t.title))
+    }
+
+    fn of_text(text: &str) -> Hay {
+        let words = words(text);
         let latin_words: Vec<String> = words.iter().map(|w| latin(w)).collect();
         Hay { plain: words.join(" "), latin: latin_words.join(" "), joined: words.concat(), latin_joined: latin_words.concat(), words, latin_words }
     }
@@ -153,6 +157,29 @@ pub fn relevance(query: &str, t: &Track) -> Option<f32> {
     }
     let hay = Hay::of(t);
     Some(asked.iter().filter(|w| hit(w, &hay)).count() as f32 / asked.len() as f32)
+}
+
+/// Of `names` (a profile's playlists), the index of the one `query` names: the most of its words, at least half of
+/// them, recognised the same way as in a track's title; of equals the one with the fewest words besides («Palaces»,
+/// not «Palaces (The Remixes, Pt. 3)»), then the first. `None` when none is named.
+pub fn named(query: &str, names: &[&str]) -> Option<usize> {
+    let asked: Vec<String> = words(query).into_iter().filter(|w| !NOT_A_NAME.contains(&w.as_str())).collect();
+    if asked.is_empty() {
+        return None;
+    }
+    let score = |name: &str| {
+        let hay = Hay::of_text(name);
+        asked.iter().filter(|w| hit(w, &hay)).count() as f32 / asked.len() as f32
+    };
+    let mut best: Option<(usize, f32, usize)> = None;
+    for (i, name) in names.iter().enumerate() {
+        let s = score(name);
+        let length = words(name).len();
+        if s >= ENOUGH && best.is_none_or(|(_, b, l)| s > b || (s == b && length < l)) {
+            best = Some((i, s, length));
+        }
+    }
+    best.map(|(i, _, _)| i)
 }
 
 /// The tracks found for `query` that are what was asked for: those with more of the words first, songs before long
@@ -376,6 +403,21 @@ mod tests {
         // «жека кто там нежная»: the track with all four words before those with three.
         let found = vec![track("Alexandra Grigorenko", "Тбили & Жека Кто ТАМ - Не Любит"), track("Жека Расту", "Кто ТАМ - Нежная")];
         assert_eq!(asked_for("жека кто там нежная", found)[0].title, "Кто ТАМ - Нежная");
+    }
+
+    #[test]
+    fn a_playlist_by_its_name() {
+        let names = ["Дорога домой", "Workout 2024", "Chill evening", "Дорожный"];
+        assert_eq!(named("дорога", &names), Some(0));
+        assert_eq!(named("воркаут", &names), Some(1), "said in Russian, written in Latin");
+        assert_eq!(named("чил", &names), Some(2), "«чил» is «Chill» in Latin letters");
+        assert_eq!(named("chill evening", &names), Some(2));
+        assert_eq!(named("дорога домой", &names), Some(0), "all the words beat a part of them");
+        assert_eq!(named("утро", &names), None);
+        assert_eq!(named("плейлист", &names), None, "nothing named");
+        // Flume's playlists, newest first: the album itself, not its remixes.
+        let flume = ["Palaces (The Remixes, Pt. 3)", "Palaces (The Remixes, Pt. 2)", "Palaces", "ESCAPE / Palaces"];
+        assert_eq!(named("паласес", &flume), Some(2));
     }
 
     #[test]

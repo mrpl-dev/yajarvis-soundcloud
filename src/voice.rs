@@ -120,7 +120,7 @@ const STRONG_VERBS: &[&str] = &["включи", "включай", "постав�
 /// Words in front of the title that are not part of it (swearing and the single letters of a split word included).
 /// Inside a title they stay: «Песня про …», «… и …».
 const FILLER: &[&str] = &[
-    "пожалуйста", "мне", "ка", "музыку", "песню", "песни", "трек", "что-нибудь", "что-то", "какую-нибудь", "свою", "свои", "мою", "мои", "любую",
+    "пожалуйста", "мне", "ка", "музыку", "песню", "песни", "трек", "что-нибудь", "что-то", "какую-нибудь", "свою", "свои", "мою", "мои", "мой", "свой", "любую",
     "блядь", "бляд", "блин", "ну", "короче", "слушай", "эй", "ладно", "щас", "ща", "быстро", "и", "ь", "а",
 ];
 const PREPOSITIONS: &[&str] = &["на", "в", "из", "с", "со", "через", "по"];
@@ -762,6 +762,14 @@ mod tests {
         // «Включи моё» waits for «любимое» (0.0.17 on the speaker played «трогай моё сердце»).
         assert_eq!(parse("включи моё любимое", true), Some(Voice::PlayLiked { shuffle: false }));
         assert_eq!(parse("включи моё сердце", true), play("мое сердце"));
+    }
+
+    #[test]
+    fn my_playlist_by_name() {
+        let playlist = |q: &str| Some(Voice::Play { query: q.into(), kind: "playlist" });
+        assert_eq!(parse("саундклауд мой плейлист дорога", false), playlist("дорога"));
+        assert_eq!(parse("включи на саундклауд мой плейлист дорога домой", false), playlist("дорога домой"));
+        assert_eq!(parse("включи плейлист ночной драйв на саундклауд", false), playlist("ночной драйв"));
     }
 
     #[test]

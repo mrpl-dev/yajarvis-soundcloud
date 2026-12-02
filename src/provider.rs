@@ -50,7 +50,7 @@ pub fn find(client: &Client, query: &str, kind: &str) -> Res<Found> {
     }
     match kind {
         "album" => Ok(Found { tracks: client.search_album(query)?, radio: Radio::Off }),
-        "playlist" => Ok(Found { tracks: client.search_playlist(query)?, radio: Radio::Off }),
+        "playlist" => Ok(Found { tracks: playlist_named(client, query)?, radio: Radio::Off }),
         _ => {
             // A name said in Russian is often written in Latin letters on SoundCloud («линкин парк» is LINKIN PARK):
             // the query as said and in Latin letters, the artist and the tracks, are looked up at once.
@@ -96,6 +96,23 @@ pub fn find(client: &Client, query: &str, kind: &str) -> Res<Found> {
             Ok(Found { tracks, radio: Radio::AfterFirst })
         }
     }
+}
+
+/// A playlist by its name: the owner's own one first, when a profile is set («мой плейлист Дорога»), then
+/// SoundCloud's search.
+fn playlist_named(client: &Client, query: &str) -> Res<Vec<Track>> {
+    if client.has_profile() {
+        match client.my_playlist(query) {
+            Ok(Some((title, tracks))) if !tracks.is_empty() => {
+                eprintln!("soundcloud: «{query}» — плейлист профиля «{title}», {} треков", tracks.len());
+                return Ok(tracks);
+            }
+            Ok(Some((title, _))) => eprintln!("soundcloud: в плейлисте профиля «{title}» ничего не включить, ищу в SoundCloud"),
+            Ok(None) => {}
+            Err(e) => eprintln!("soundcloud: плейлисты профиля: {e}"),
+        }
+    }
+    client.search_playlist(query)
 }
 
 /// The artist's popular tracks when the lookup for `how` found an account with enough of them to play.
@@ -239,17 +256,22 @@ pub fn handle(player: &Arc<Player>, op: &str, args: &Value) -> Result<Value, Str
             player.start(tracks, &ticket, Radio::AfterFirst).ok_or("отменено: пришёл другой запрос")?;
             Ok(json!({"value": track_json(&first), "state": remote(player)}))
         }
+        // «Включи мой плейлист Дорога (вперемешку)» through the core: the owner's playlist first, then a search.
         "play_playlist" => {
             let query = text("query");
-            if args.get("queue").and_then(Value::as_bool) == Some(true) {
-                let tracks = player.client().search_playlist(&query).map_err(|e| failed(e.as_ref()))?;
-                let first = tracks.first().cloned().ok_or("такого плейлиста в SoundCloud нет")?;
-                return match player.enqueue(tracks) {
-                    Some(_) => Ok(json!({"value": track_json(&first), "state": remote(player)})),
-                    None => play(player, &query, "playlist"),
-                };
+            let ticket = player.begin();
+            let mut tracks = playlist_named(player.client(), &query).map_err(|e| failed(e.as_ref()))?;
+            let first = tracks.first().cloned().ok_or("такого плейлиста в SoundCloud нет")?;
+            if args.get("shuffle").and_then(Value::as_bool) == Some(true) {
+                pick::shuffle(&mut tracks);
             }
-            play(player, &query, "playlist")
+            let first = tracks.first().cloned().unwrap_or(first);
+            if args.get("queue").and_then(Value::as_bool) == Some(true) && player.enqueue(tracks.clone()).is_some() {
+                return Ok(json!({"value": track_json(&first), "state": remote(player)}));
+            }
+            eprintln!("soundcloud: ядро: плейлист «{query}» → {}", first.name());
+            player.start(tracks, &ticket, Radio::Off).ok_or("отменено: пришёл другой запрос")?;
+            Ok(json!({"value": track_json(&first), "state": remote(player)}))
         }
         // «Включи моё любимое» through the core (the model's `play_music`, a text in the panel): the profile's likes.
         "play_liked" => {
