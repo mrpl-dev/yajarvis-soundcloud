@@ -177,6 +177,80 @@ pub fn asked_for(query: &str, tracks: Vec<Track>) -> Vec<Track> {
     rated.into_iter().map(|(_, t)| t).collect()
 }
 
+/// How many times more the Latin search's best track must be played to win over the Cyrillic one: «линкин парк»
+/// finds songs about the band (hundreds of plays) and «linkin park» the band (millions); «тбили» finds Тбили himself
+/// (11,9 M) and «tbili» his reuploads (0,9 M).
+const LATIN_WINS: u64 = 5;
+/// The first tracks of a search compared by their plays.
+const COMPARED: usize = 5;
+
+/// The query in Latin letters, the way names are written on SoundCloud («линкин парк» → «linkin park»); `None` for a
+/// query with no Cyrillic in it.
+pub fn latin_query(query: &str) -> Option<String> {
+    let lowered = query.to_lowercase();
+    if !lowered.chars().any(|c| ('\u{0400}'..='\u{04FF}').contains(&c)) {
+        return None;
+    }
+    let mut out = String::with_capacity(lowered.len());
+    for c in lowered.chars() {
+        let t = match c {
+            'а' => "a",
+            'б' => "b",
+            'в' => "v",
+            'г' => "g",
+            'д' => "d",
+            'е' | 'э' => "e",
+            'ё' => "yo",
+            'ж' => "zh",
+            'з' => "z",
+            'и' => "i",
+            'й' | 'ы' => "y",
+            'к' => "k",
+            'л' => "l",
+            'м' => "m",
+            'н' => "n",
+            'о' => "o",
+            'п' => "p",
+            'р' => "r",
+            'с' => "s",
+            'т' => "t",
+            'у' => "u",
+            'ф' => "f",
+            'х' => "kh",
+            'ц' => "ts",
+            'ч' => "ch",
+            'ш' => "sh",
+            'щ' => "shch",
+            'ъ' | 'ь' => "",
+            'ю' => "yu",
+            'я' => "ya",
+            _ => {
+                out.push(c);
+                continue;
+            }
+        };
+        out.push_str(t);
+    }
+    Some(out)
+}
+
+/// How much the first tracks of a search are listened to: the most played of them.
+fn strength(tracks: &[Track]) -> u64 {
+    tracks.iter().take(COMPARED).filter_map(|t| t.playback_count).max().unwrap_or(0)
+}
+
+/// Of the tracks found for the query as said and in Latin letters (both already `asked_for`), the ones to play: the
+/// Latin ones when they are listened to far more, the ones as said otherwise. Whether the Latin ones won.
+pub fn cyrillic_or_latin(said: Vec<Track>, latin: Vec<Track>) -> (Vec<Track>, bool) {
+    if latin.is_empty() {
+        return (said, false);
+    }
+    if said.is_empty() || strength(&latin) >= LATIN_WINS.saturating_mul(strength(&said).max(1)) {
+        return (latin, true);
+    }
+    (said, false)
+}
+
 /// The tracks in a random order («моё любимое вперемешку»): Fisher–Yates on a xorshift seeded by the clock.
 pub fn shuffle<T>(items: &mut [T]) {
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1);
@@ -302,6 +376,41 @@ mod tests {
         // «жека кто там нежная»: the track with all four words before those with three.
         let found = vec![track("Alexandra Grigorenko", "Тбили & Жека Кто ТАМ - Не Любит"), track("Жека Расту", "Кто ТАМ - Нежная")];
         assert_eq!(asked_for("жека кто там нежная", found)[0].title, "Кто ТАМ - Нежная");
+    }
+
+    #[test]
+    fn the_query_in_latin_letters() {
+        assert_eq!(latin_query("линкин парк").as_deref(), Some("linkin park"));
+        assert_eq!(latin_query("рамштайн").as_deref(), Some("ramshtayn"));
+        assert_eq!(latin_query("Тбили Тёплый").as_deref(), Some("tbili tyoplyy"));
+        assert_eq!(latin_query("linkin park"), None, "nothing to transliterate");
+        assert_eq!(latin_query("5 утра").as_deref(), Some("5 utra"));
+    }
+
+    #[test]
+    fn the_latin_search_wins_only_by_far() {
+        let played = |author: &str, title: &str, plays: u64| {
+            let mut t = track(author, title);
+            t.playback_count = Some(plays);
+            t
+        };
+        // SoundCloud 02.12: «линкин парк» finds songs about the band, «linkin park» the band.
+        let said = vec![played("DJ КРАСАВИЧК", "Трек про яйца X Линкин парк", 2), played("Vansodyny", "Тайлер фитанул с линкин парк", 383)];
+        let latin = vec![played("LINKIN PARK", "Lost", 3_937_942)];
+        let (chosen, won) = cyrillic_or_latin(said, latin);
+        assert!(won);
+        assert_eq!(chosen[0].title, "Lost");
+        // «тбили»: Тбили himself in Cyrillic, reuploads in Latin.
+        let said = vec![played("ХТБ", "ХТБ & Тбили Тёплый - Не уходи", 11_897_709)];
+        let latin = vec![played("uuu73", "Tbili - 3 Метра Над Уровнем Фена", 857_816)];
+        let (chosen, won) = cyrillic_or_latin(said, latin);
+        assert!(!won);
+        assert_eq!(chosen[0].title, "ХТБ & Тбили Тёплый - Не уходи");
+        // Nothing as said: the Latin ones; nothing in Latin: as said.
+        assert!(cyrillic_or_latin(Vec::new(), vec![played("A", "B", 1)]).1);
+        assert!(!cyrillic_or_latin(vec![played("A", "B", 1)], Vec::new()).1);
+        // No plays known at all: as said.
+        assert!(!cyrillic_or_latin(vec![track("A", "B")], vec![track("C", "D")]).1);
     }
 
     #[test]

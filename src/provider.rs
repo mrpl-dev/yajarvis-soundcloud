@@ -55,25 +55,67 @@ pub fn find(client: &Client, query: &str, kind: &str) -> Res<Found> {
         "album" => Ok(Found { tracks: client.search_album(query)?, radio: Radio::Off }),
         "playlist" => Ok(Found { tracks: client.search_playlist(query)?, radio: Radio::Off }),
         _ => {
-            // The artist and the tracks are looked up at once; the artist wins when they have enough to play.
-            let (artist, tracks) = thread::scope(|scope| {
+            // A name said in Russian is often written in Latin letters on SoundCloud («линкин парк» is LINKIN PARK):
+            // the query as said and in Latin letters, the artist and the tracks, are looked up at once.
+            let latin = pick::latin_query(query);
+            let joined = |r: thread::Result<Res<Option<(String, Vec<Track>)>>>| r.unwrap_or_else(|_| Err("artist lookup panicked".into()));
+            let (artist, artist_latin, tracks, tracks_latin) = thread::scope(|scope| {
                 let artist = scope.spawn(|| client.artist_tracks(query));
+                let artist_latin = latin.as_deref().map(|l| scope.spawn(move || client.artist_tracks(l)));
+                let tracks_latin = latin.as_deref().map(|l| scope.spawn(move || client.search_tracks(l)));
                 let tracks = client.search_tracks(query);
-                (artist.join().unwrap_or_else(|_| Err("artist lookup panicked".into())), tracks)
+                (
+                    joined(artist.join()),
+                    artist_latin.map(|j| joined(j.join())),
+                    tracks,
+                    tracks_latin.map(|j| j.join().unwrap_or_else(|_| Err("search panicked".into()))),
+                )
             });
-            match artist {
-                Ok(Some((name, top))) if top.len() >= MIN_ARTIST_TRACKS => {
-                    eprintln!("soundcloud: «{query}» — исполнитель {name}, {} треков", top.len());
-                    return Ok(Found { tracks: top, radio: Radio::AtEnd });
-                }
-                Ok(Some((name, top))) => {
-                    eprintln!("soundcloud: «{query}» — у исполнителя {name} играется треков: {}, беру поиск", top.len());
-                }
-                Ok(None) => {}
-                Err(e) => eprintln!("soundcloud: исполнитель «{query}»: {e}"),
+            // The artist named as said wins when they have enough to play.
+            if let Some(top) = artist_queue(query, artist) {
+                return Ok(Found { tracks: top, radio: Radio::AtEnd });
             }
             // SoundCloud finds something for any words: only what has the words asked for is played.
-            Ok(Found { tracks: pick::asked_for(query, tracks?), radio: Radio::AfterFirst })
+            let said = pick::asked_for(query, tracks?);
+            let latin_found = match tracks_latin {
+                Some(Ok(found)) => pick::asked_for(query, found),
+                Some(Err(e)) => {
+                    eprintln!("soundcloud: поиск латиницей «{}»: {e}", latin.as_deref().unwrap_or(""));
+                    Vec::new()
+                }
+                None => Vec::new(),
+            };
+            let (tracks, latin_won) = pick::cyrillic_or_latin(said, latin_found);
+            if !latin_won {
+                return Ok(Found { tracks, radio: Radio::AfterFirst });
+            }
+            // The Latin spelling is the one listened to: its artist, if any, then its tracks. Only then: «tbili» is
+            // also an account of reuploads, while «тбили» finds Тбили himself.
+            let how = latin.unwrap_or_default();
+            eprintln!("soundcloud: «{query}» латиницей («{how}») слушают больше — беру эти треки");
+            if let Some(top) = artist_latin.and_then(|found| artist_queue(&how, found)) {
+                return Ok(Found { tracks: top, radio: Radio::AtEnd });
+            }
+            Ok(Found { tracks, radio: Radio::AfterFirst })
+        }
+    }
+}
+
+/// The artist's popular tracks when the lookup for `how` found an account with enough of them to play.
+fn artist_queue(how: &str, found: Res<Option<(String, Vec<Track>)>>) -> Option<Vec<Track>> {
+    match found {
+        Ok(Some((name, top))) if top.len() >= MIN_ARTIST_TRACKS => {
+            eprintln!("soundcloud: «{how}» — исполнитель {name}, {} треков", top.len());
+            Some(top)
+        }
+        Ok(Some((name, top))) => {
+            eprintln!("soundcloud: «{how}» — у исполнителя {name} играется треков: {}, беру поиск", top.len());
+            None
+        }
+        Ok(None) => None,
+        Err(e) => {
+            eprintln!("soundcloud: исполнитель «{how}»: {e}");
+            None
         }
     }
 }

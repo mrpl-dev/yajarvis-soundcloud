@@ -55,7 +55,7 @@ fn show(tracks: &[Track], limit: usize) {
     for (i, t) in tracks.iter().take(limit).enumerate() {
         let secs = t.duration.unwrap_or(0) / 1000;
         let (format, kind) = t.transcoding().map(|(tr, k)| (format!("{} {}", tr.format.protocol, tr.format.mime_type), format!("{k:?}"))).unwrap_or_default();
-        println!("{:>2}. {}  [{}:{:02}]  id {}  {kind}  ({format})", i + 1, t.name(), secs / 60, secs % 60, t.id);
+        println!("{:>2}. {}  [{}:{:02}]  plays {}  id {}  {kind}  ({format})", i + 1, t.name(), secs / 60, secs % 60, t.playback_count.unwrap_or(0), t.id);
         println!("    {}", t.permalink_url.as_deref().unwrap_or(""));
     }
     println!("{} track(s)", tracks.len());
@@ -69,6 +69,9 @@ fn search(client: &Client, phrase: &str) -> soundcloud_plugin::Res<()> {
     // What the plugin would play of them: the ones with enough of the words asked for.
     let kept = soundcloud_plugin::pick::asked_for(phrase, tracks);
     println!("asked for: {} track(s){}", kept.len(), kept.first().map(|t| format!(", the first: {}", t.name())).unwrap_or_default());
+    // What a request to play would start: the artist, the search as said or in Latin letters.
+    let found = soundcloud_plugin::provider::find(client, phrase, "any")?;
+    println!("plays: {} ({} in the queue)", found.tracks.first().map(Track::name).unwrap_or_default(), found.tracks.len());
     Ok(())
 }
 

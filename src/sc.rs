@@ -165,6 +165,9 @@ pub struct Track {
     pub permalink_url: Option<String>,
     #[serde(default)]
     pub artwork_url: Option<String>,
+    /// How many times it was played on SoundCloud: a song people listen to, not a joke about it.
+    #[serde(default)]
+    pub playback_count: Option<u64>,
 }
 
 impl Track {
@@ -180,6 +183,7 @@ impl Track {
             duration: None,
             permalink_url: None,
             artwork_url: None,
+            playback_count: None,
         }
     }
 
