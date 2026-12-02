@@ -252,6 +252,18 @@ impl Player {
         true
     }
 
+    /// The tracks after the current one in a random order («перемешай»); false if nothing plays or nothing comes next.
+    pub fn shuffle_upcoming(&self) -> bool {
+        let Some(s) = self.session() else { return false };
+        let mut q = s.queue.lock().unwrap();
+        if !q.running || q.retired || q.index + 1 >= q.tracks.len() {
+            return false;
+        }
+        let from = q.index + 1;
+        crate::pick::shuffle(&mut q.tracks[from..]);
+        true
+    }
+
     /// The plugin's own quick phrase has just started music for `query`.
     pub fn note_quick(&self, query: &str) {
         *self.quick.lock().unwrap() = Some((plain(query), Instant::now()));

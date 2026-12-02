@@ -182,7 +182,9 @@ fn run(source: Box<dyn Read + Send + Sync>, kind: Kind, open: OpenSink, flags: &
         let seek = flags.seek.swap(0, Ordering::AcqRel);
         if seek > 0 {
             let target = seek - 1;
-            let now = if rate > 0 { frames_played * 1000 / rate } else { 0 };
+            // Before the first packet the stream's own start is where it plays: «в начало» right after a jump to
+            // 1:00 (the stream opened at 1:00, nothing decoded yet) was taken for no jump at all.
+            let now = if rate > 0 { frames_played * 1000 / rate } else { flags.start_ms.load(Ordering::Acquire) };
             if target < now || (flags.seekable.load(Ordering::Acquire) && target > now + FAR_JUMP_MS) {
                 if let Some(o) = out.as_mut() {
                     o.stop_now();

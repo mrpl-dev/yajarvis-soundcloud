@@ -175,6 +175,10 @@ impl SoundCloud {
                 // of three. When it does in time, the plugin takes the running session over (`provider`).
                 search_and_play(self.player.clone(), query, kind.to_owned(), COMMAND_SEARCH_WAIT, &slow).await
             }
+            Voice::Related => {
+                self.memory.lock().unwrap().used();
+                related(self.player.clone()).await
+            }
             Voice::PlayLiked { shuffle } => {
                 self.memory.lock().unwrap().used();
                 let kind = if shuffle { "liked_shuffle" } else { "liked" };
@@ -300,6 +304,25 @@ async fn search_and_play(player: Arc<Player>, query: String, kind: String, wait:
 
 const NOTHING_PLAYS: &str = "Сейчас ничего не играет.";
 
+/// `text` with a capital first letter.
+fn sentence(text: &str) -> String {
+    let mut chars = text.chars();
+    chars.next().map(|first| first.to_uppercase().chain(chars).collect()).unwrap_or_default()
+}
+
+/// «Включи похожее»: the tracks like the current one, the way the core's `related` starts them. A slow answer says
+/// so and the music starts when they are found.
+async fn related(player: Arc<Player>) -> String {
+    let job = tokio::task::spawn_blocking(move || provider::handle(&player, "related", &Value::Null));
+    match tokio::time::timeout(COMMAND_SEARCH_WAIT, job).await {
+        Ok(Ok(Ok(reply))) => reply["value"].as_str().unwrap_or("Включаю похожее.").to_owned(),
+        // «сейчас ничего не играет», «похожих в SoundCloud не нашлось»: said as a sentence.
+        Ok(Ok(Err(why))) => format!("{}.", sentence(&why)),
+        Ok(Err(_)) => "В SoundCloud не получилось: что-то сломалось.".to_owned(),
+        Err(_) => "Ищу похожее в SoundCloud.".to_owned(),
+    }
+}
+
 /// A control (pause, next, ...) and the words that answer it.
 fn control(player: &Player, voice: &Voice) -> String {
     let answer = |done: bool, text: &str| if done { text.to_owned() } else { NOTHING_PLAYS.to_owned() };
@@ -309,6 +332,20 @@ fn control(player: &Player, voice: &Voice) -> String {
         Voice::Next => answer(player.skip(1), "Следующий трек."),
         Voice::Previous => answer(player.skip(-1), "Предыдущий трек."),
         Voice::Stop => answer(player.stop(), "Остановил."),
+        Voice::Seek { secs, from_start } => {
+            let Some(status) = player.status().filter(|s| s.running) else { return NOTHING_PLAYS.to_owned() };
+            let from = if *from_start { 0 } else { status.position_ms as i64 };
+            // Not past the end: a second before it, the track ends on its own.
+            let end = if status.duration_ms > 0 { status.duration_ms as i64 - 1000 } else { i64::MAX };
+            let to = (from + secs * 1000).clamp(0, end.max(0)) as u64;
+            answer(player.seek(to), &format!("Перематываю на {}.", clock(to)))
+        }
+        Voice::Repeat(true) => answer(player.set_repeat(true), "Повторяю этот трек."),
+        Voice::Repeat(false) => answer(player.set_repeat(false), "Повтор выключен."),
+        Voice::Shuffle if player.status().is_some_and(|s| s.running) => {
+            if player.shuffle_upcoming() { "Перемешал очередь.".to_owned() } else { "Перемешивать нечего: дальше в очереди пусто.".to_owned() }
+        }
+        Voice::Shuffle => NOTHING_PLAYS.to_owned(),
         _ => playing_text(player),
     }
 }

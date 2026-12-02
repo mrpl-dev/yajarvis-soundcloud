@@ -21,6 +21,14 @@ pub enum Voice {
     Next,
     Previous,
     Stop,
+    /// «Перемотай на минуту вперёд»: `secs` from where it plays (back when negative), or from the start.
+    Seek { secs: i64, from_start: bool },
+    /// «Повтори этот трек» (`true`), «выключи повтор» (`false`).
+    Repeat(bool),
+    /// «Включи похожее»: the tracks like the current one.
+    Related,
+    /// «Перемешай»: the tracks still to come in a random order.
+    Shuffle,
     /// «Что играет».
     Status,
     /// «Саундклауд тест» in any spelling: the plugin's state, a check that it is there.
@@ -211,8 +219,9 @@ pub fn alice_command(phrase: &str) -> Option<Voice> {
     if !meant.is_empty() && meant.len() <= 2 && meant.iter().all(|w| STOP_ALONE.contains(w)) {
         return Some(Voice::Stop);
     }
+    // Seeking, repeat, «похожее», «перемешай» said to Alice are hers: her player has them too.
     match control(&words) {
-        Some(Voice::Status) | None => None,
+        Some(Voice::Status | Voice::Seek { .. } | Voice::Repeat(_) | Voice::Related | Voice::Shuffle) | None => None,
         some => some,
     }
 }
@@ -338,6 +347,10 @@ fn with_service(words: &[String]) -> Option<Voice> {
     if words.iter().any(|w| VOLUME_WORDS.contains(&w.as_str())) {
         return None;
     }
+    // «Саундклауд, перемотай на минуту вперёд»: the words of a queue command are not a title.
+    if let Some(queue) = queue_control(words) {
+        return Some(queue);
+    }
     let mut kind = "any";
     let mut verb = false;
     let mut query: Vec<&str> = Vec::new();
@@ -411,8 +424,99 @@ const CONTROL_WORDS: &[&str] = &[
     "песня", "плеер", "что", "играет", "сейчас", "скип", "пропусти", "переключи", "приостанови",
 ];
 
-/// «Пауза», «продолжи», «дальше», «назад», «останови музыку», «что играет».
+/// How far «перемотай вперёд» goes when no time is said.
+const SEEK_SECS: i64 = 30;
+
+/// Seconds in «на минуту», «на 30 секунд», «на полторы минуты», «двадцать пять секунд»; `None` when no time is said.
+fn amount(words: &[String]) -> Option<i64> {
+    let number = |w: &str| -> Option<f64> {
+        Some(match w {
+            "одну" | "один" | "одна" => 1.0,
+            "две" | "два" => 2.0,
+            "три" => 3.0,
+            "четыре" => 4.0,
+            "пять" => 5.0,
+            "десять" => 10.0,
+            "пятнадцать" => 15.0,
+            "двадцать" => 20.0,
+            "тридцать" => 30.0,
+            "сорок" => 40.0,
+            "пятьдесят" => 50.0,
+            "полторы" => 1.5,
+            _ => w.parse().ok()?,
+        })
+    };
+    let mut count: Option<f64> = None;
+    for w in words.iter().map(String::as_str) {
+        if w == "полминуты" {
+            return Some(30);
+        }
+        if let Some(n) = number(w) {
+            count = Some(count.unwrap_or(0.0) + n);
+            continue;
+        }
+        let unit = if w.starts_with("сек") {
+            1.0
+        } else if w.starts_with("мин") {
+            60.0
+        } else {
+            count = None;
+            continue;
+        };
+        return Some((count.unwrap_or(1.0) * unit).round() as i64);
+    }
+    None
+}
+
+/// «Перемотай на минуту вперёд / назад / в начало», «повтори этот трек», «выключи повтор», «включи похожее»,
+/// «перемешай»: the queue of the plugin's music.
+fn queue_control(words: &[String]) -> Option<Voice> {
+    let has = |w: &str| words.iter().any(|x| x == w);
+    let any = |list: &[&str]| list.iter().any(|w| has(w));
+    let starts = |p: &str| words.iter().any(|x| x.starts_with(p));
+    let joined = words.join(" ");
+    // Seeking; «перемотай на следующий трек» is «дальше».
+    let seek = ["перемота", "перемоти", "промота", "промоти", "отмота", "отмоти", "мотани", "мотни"].iter().any(|p| starts(p));
+    if seek && !starts("следующ") && !starts("предыдущ") {
+        if any(&["начало", "начала", "сначала"]) {
+            return Some(Voice::Seek { secs: 0, from_start: true });
+        }
+        let back = has("назад") || starts("отмот");
+        let secs = amount(words).unwrap_or(SEEK_SECS);
+        return Some(Voice::Seek { secs: if back { -secs } else { secs }, from_start: false });
+    }
+    if ["трек сначала", "песню сначала", "трек с начала", "песню с начала", "с начала трека", "с начала песни"].iter().any(|p| joined.contains(p)) {
+        return Some(Voice::Seek { secs: 0, from_start: true });
+    }
+    // Repeat: «повтори» alone may be «повтори, что сказал» — the model's.
+    let repeat_noun = any(&["повтор", "повтора", "повтору", "повторе"]);
+    if (repeat_noun || starts("повторя")) && any(&["выключи", "отключи", "убери", "без", "хватит", "не", "отмени"]) {
+        return Some(Voice::Repeat(false));
+    }
+    if repeat_noun || (any(&["повтори", "повторяй"]) && any(&["трек", "песню", "эту", "этот", "его", "ее"])) {
+        return Some(Voice::Repeat(true));
+    }
+    if starts("похож") {
+        return Some(Voice::Related);
+    }
+    // «Перемешай (очередь)», «включи вперемешку»; not «моё любимое вперемешку».
+    if words.iter().any(|w| SHUFFLE.contains(&w.as_str())) {
+        let rest = words.iter().map(String::as_str).filter(|w| {
+            !(SHUFFLE.contains(w) || PLAY_VERBS.contains(w) || FILLER.contains(w) || PREPOSITIONS.contains(w))
+                && !matches!(*w, "очередь" | "треки" | "песни" | "все" | "soundcloud" | "порядке" | "порядок" | "сделай")
+        });
+        if rest.count() == 0 {
+            return Some(Voice::Shuffle);
+        }
+    }
+    None
+}
+
+/// «Пауза», «продолжи», «дальше», «назад», «останови музыку», «что играет», and the queue commands.
 fn control(words: &[String]) -> Option<Voice> {
+    if let Some(queue) = queue_control(words) {
+        return Some(queue);
+    }
     let has = |w: &str| words.iter().any(|x| x == w);
     let any = |list: &[&str]| list.iter().any(|w| has(w));
     let joined = words.join(" ");
@@ -658,6 +762,40 @@ mod tests {
         // «Включи моё» waits for «любимое» (0.0.17 on the speaker played «трогай моё сердце»).
         assert_eq!(parse("включи моё любимое", true), Some(Voice::PlayLiked { shuffle: false }));
         assert_eq!(parse("включи моё сердце", true), play("мое сердце"));
+    }
+
+    #[test]
+    fn queue_commands() {
+        let seek = |secs, from_start| Some(Voice::Seek { secs, from_start });
+        // While the plugin's music plays, without the service's name.
+        assert_eq!(parse("перемотай на минуту вперёд", true), seek(60, false));
+        assert_eq!(parse("перемотай вперёд", true), seek(30, false), "no time said: 30 s");
+        assert_eq!(parse("перемотай назад на 10 секунд", true), seek(-10, false));
+        assert_eq!(parse("отмотай на полминуты", true), seek(-30, false));
+        assert_eq!(parse("перемотай на полторы минуты", true), seek(90, false));
+        assert_eq!(parse("промотай двадцать пять секунд", true), seek(25, false));
+        assert_eq!(parse("перемотай в начало", true), seek(0, true));
+        assert_eq!(parse("включи трек сначала", true), seek(0, true));
+        assert_eq!(parse("перемотай на следующий трек", true), Some(Voice::Next));
+        assert_eq!(parse("назад", true), Some(Voice::Previous), "«назад» alone is still the previous track");
+        assert_eq!(parse("повтори этот трек", true), Some(Voice::Repeat(true)));
+        assert_eq!(parse("поставь на повтор", true), Some(Voice::Repeat(true)));
+        assert_eq!(parse("выключи повтор", true), Some(Voice::Repeat(false)));
+        assert_eq!(parse("хватит повторять", true), Some(Voice::Repeat(false)));
+        assert_eq!(parse("повтори", true), None, "«повтори» alone is the model's: what it said");
+        assert_eq!(parse("включи похожее", true), Some(Voice::Related));
+        assert_eq!(parse("перемешай очередь", true), Some(Voice::Shuffle));
+        assert_eq!(parse("перемешай", true), Some(Voice::Shuffle));
+        // With the service's name: queue commands, not titles.
+        assert_eq!(parse("саундклауд перемотай на минуту вперёд", false), seek(60, false));
+        assert_eq!(parse("включи на саундклауд похожее", false), Some(Voice::Related));
+        assert_eq!(parse("саундклауд перемешай", false), Some(Voice::Shuffle));
+        // Not the queue: the likes shuffled; Alice's own player has these.
+        assert_eq!(parse("включи моё любимое вперемешку", true), Some(Voice::PlayLiked { shuffle: true }));
+        assert_eq!(alice_command("Алиса, перемотай вперёд"), None);
+        assert_eq!(alice_command("Алиса, включи похожее"), None);
+        assert_eq!(alice_command("Алиса, перемешай"), None);
+        assert_eq!(alice_command("Алиса, пауза"), Some(Voice::Pause), "her pause still pauses ours");
     }
 
     #[test]
