@@ -12,13 +12,16 @@
 use std::{
     io,
     panic::{self, AssertUnwindSafe},
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU32, AtomicU64, Ordering},
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+
+use serde::{Deserialize, Serialize};
 
 use crate::{
     audio::{Flags, Outcome, Sink},
@@ -52,6 +55,72 @@ const REFILL_AT: usize = 2;
 const FILL_WAIT: Duration = Duration::from_secs(8);
 /// A queue never grows past this (a radio left on all day).
 const MAX_QUEUE: usize = 500;
+/// The queue kept on disk: this many tracks before the current one («назад» after a restart) and after it.
+const KEPT_BEFORE: usize = 20;
+const KEPT_AFTER: usize = 200;
+/// While the music plays its place is written this often; a pause, another track or a stop at once.
+const KEEP_EVERY_MS: u64 = 30_000;
+
+/// The queue as it is kept on disk between runs of the plugin (an update, a restart of the core, a reboot): the
+/// tracks around the current one by id, the place in it, and whether it goes on by itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Kept {
+    pub ids: Vec<u64>,
+    /// The current track in `ids`.
+    pub index: usize,
+    pub position_ms: u64,
+    pub paused: bool,
+    pub radio: bool,
+    /// The current track's name, for the log.
+    pub name: String,
+    /// When it was written, seconds since 1970.
+    pub at: u64,
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+impl Kept {
+    /// How long ago it was written.
+    pub fn age(&self) -> Duration {
+        Duration::from_secs(unix_now().saturating_sub(self.at))
+    }
+
+    /// Where to go on in `tracks` (the kept ids that still play, in their order): the kept track at its place, or,
+    /// when it does not play any more, the next of the kept ones from its start. `None` when none of them is left.
+    pub fn place_in(&self, tracks: &[Track]) -> Option<(usize, u64)> {
+        let current = *self.ids.get(self.index)?;
+        if let Some(i) = tracks.iter().position(|t| t.id == current) {
+            return Some((i, self.position_ms));
+        }
+        let after = &self.ids[self.index + 1..];
+        tracks.iter().position(|t| after.contains(&t.id)).map(|i| (i, 0))
+    }
+
+    /// Worth writing over `self`: another queue or track, a pause or a resume, the place moved on by
+    /// `KEEP_EVERY_MS`, or moved at all when the plugin is about to stop (`now`).
+    fn outdated_by(&self, new: &Kept, now: bool) -> bool {
+        let moved = self.position_ms.abs_diff(new.position_ms);
+        self.ids != new.ids || self.index != new.index || self.paused != new.paused || self.radio != new.radio || moved >= KEEP_EVERY_MS || (now && moved > 0)
+    }
+}
+
+/// What there is to keep of the player now.
+enum ToKeep {
+    /// Nothing plays (stopped: what was kept at the stop stays) or the queue is being replaced.
+    Nothing,
+    /// The queue played to its end: there is nothing to go on with.
+    Ended,
+    Queue(Kept),
+}
+
+/// Writes `kept` whole or not at all: into a file next to it, then over it.
+fn write_kept(path: &Path, kept: &Kept) -> io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, serde_json::to_vec(kept).map_err(io::Error::other)?)?;
+    std::fs::rename(&tmp, path)
+}
 
 /// Whether a queue goes on by itself, and from where.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,6 +158,8 @@ struct Queue {
     filling: bool,
     /// The current track plays again and again («поставь на повтор»).
     repeat: bool,
+    /// Where the first track starts (a queue kept from the last run goes on where it was), ms.
+    start_ms: u64,
 }
 
 struct Session {
@@ -135,6 +206,10 @@ pub struct Player {
     /// Until then a «pause» from the core is not done: Alice's player started her music because of the plugin's own
     /// «продолжи», and the core takes that for her music being asked for.
     core_pause_hold: Mutex<Option<Instant>>,
+    /// Where the queue is kept between runs (`keep_in`); nothing is written without it (tests).
+    keep_path: Mutex<Option<PathBuf>>,
+    /// What was last written there, or read from there at the start.
+    kept: Mutex<Option<Kept>>,
 }
 
 /// A «pause» / «resume» from the core this close to a press of the button is the core's handling of that press.
@@ -177,12 +252,15 @@ impl Player {
             quick: Mutex::new(None),
             button_at: Mutex::new(None),
             core_pause_hold: Mutex::new(None),
+            keep_path: Mutex::new(None),
+            kept: Mutex::new(None),
         });
-        // Lets the music go back up when an end of conversation was missed.
+        // Lets the music go back up when an end of conversation was missed, and keeps the queue on disk.
         let watch = Arc::downgrade(&player);
         thread::spawn(move || {
             while let Some(player) = watch.upgrade() {
                 player.release_stale_duck();
+                player.keep(false);
                 drop(player);
                 thread::sleep(Duration::from_secs(1));
             }
@@ -217,6 +295,11 @@ impl Player {
     /// Plays `tracks` from the first one; whatever played before is stopped. `None`, and nothing started, when a
     /// newer request or a stop has come since `ticket` was taken; otherwise the number of the session.
     pub fn start(&self, tracks: Vec<Track>, ticket: &Ticket, radio: Radio) -> Option<u64> {
+        self.start_at(tracks, ticket, radio, 0, 0)
+    }
+
+    /// `start` from the track at `index`, `from_ms` into it: a queue kept from the last run goes on where it was.
+    pub fn start_at(&self, tracks: Vec<Track>, ticket: &Ticket, radio: Radio, index: usize, from_ms: u64) -> Option<u64> {
         // The check and the swap are one step: a request that begins after the check is the newer one and swaps
         // after this one.
         let mut current = self.current.lock().unwrap();
@@ -227,11 +310,25 @@ impl Player {
             retire(&old);
         }
         let flags = Flags::new();
+        // Until the first sound the place is where the queue goes on, not 0 (it is kept on disk meanwhile).
+        flags.position_ms.store(from_ms, Ordering::Release);
         flags.volume.store(self.volume.load(Ordering::Acquire), Ordering::Release);
         flags.duck.store(self.duck.load(Ordering::Acquire), Ordering::Release);
-        let seed = tracks.first().cloned();
+        let index = index.min(tracks.len().saturating_sub(1));
+        let seed = tracks.get(index).cloned();
         let fill_now = radio == Radio::AfterFirst && seed.is_some();
-        let queue = Queue { tracks, index: 0, advance: 0, error: None, running: true, retired: false, radio: radio != Radio::Off, filling: fill_now, repeat: false };
+        let queue = Queue {
+            tracks,
+            index,
+            advance: 0,
+            error: None,
+            running: true,
+            retired: false,
+            radio: radio != Radio::Off,
+            filling: fill_now,
+            repeat: false,
+            start_ms: from_ms,
+        };
         let session = Arc::new(Session { flags, queue: Mutex::new(queue) });
         *current = Some(session.clone());
         drop(current);
@@ -325,8 +422,10 @@ impl Player {
         q.tracks.iter().skip(q.index + 1).take(n).cloned().collect()
     }
 
-    /// Stops the music and cancels the searches still on their way; false if there was neither.
+    /// Stops the music and cancels the searches still on their way; false if there was neither. The queue is kept
+    /// where it stopped: «продолжи» goes on with it, also after a restart.
     pub fn stop(&self) -> bool {
+        self.keep(true);
         self.epoch.fetch_add(1, Ordering::AcqRel);
         let searching = self.pending.load(Ordering::Acquire) > 0;
         let was_playing = self.current.lock().unwrap().take().is_some_and(|s| retire(&s));
@@ -431,8 +530,70 @@ impl Player {
         }
     }
 
-    /// The core asked for the state just now: it follows this music (it polls about once a second while it does),
-    /// so the pause button and Alice's mutual pause are its business.
+    /// Keeps the queue in `path` from now on, and reads what was kept there by the last run.
+    pub fn keep_in(&self, path: PathBuf) {
+        let kept = std::fs::read(&path).ok().and_then(|bytes| serde_json::from_slice::<Kept>(&bytes).ok());
+        if let Some(k) = &kept {
+            let ago = k.age().as_secs();
+            eprintln!("player: сохранённая очередь: «{}», трек {} из {}, {}:{:02}, записана {} мин назад", k.name, k.index + 1, k.ids.len(), k.position_ms / 60_000, k.position_ms / 1000 % 60, ago / 60);
+        }
+        *self.kept.lock().unwrap() = kept;
+        *self.keep_path.lock().unwrap() = Some(path);
+    }
+
+    /// The queue kept on disk, if there is one to go on with.
+    pub fn kept(&self) -> Option<Kept> {
+        self.kept.lock().unwrap().clone()
+    }
+
+    fn to_keep(&self) -> ToKeep {
+        let Some(s) = self.session() else { return ToKeep::Nothing };
+        let q = s.queue.lock().unwrap();
+        if q.retired {
+            return ToKeep::Nothing;
+        }
+        if !q.running {
+            // A queue given up after failures is kept as it was: «продолжи» tries it again.
+            return if q.index >= q.tracks.len() { ToKeep::Ended } else { ToKeep::Nothing };
+        }
+        let Some(current) = q.tracks.get(q.index) else { return ToKeep::Nothing };
+        let from = q.index.saturating_sub(KEPT_BEFORE);
+        let to = (q.index + 1 + KEPT_AFTER).min(q.tracks.len());
+        ToKeep::Queue(Kept {
+            ids: q.tracks[from..to].iter().map(|t| t.id).collect(),
+            index: q.index - from,
+            position_ms: s.flags.position_ms.load(Ordering::Acquire),
+            paused: s.flags.paused.load(Ordering::Acquire),
+            radio: q.radio,
+            name: current.name(),
+            at: unix_now(),
+        })
+    }
+
+    /// Writes the queue to disk when it changed enough (see `Kept::outdated_by`); `now`: the plugin may stop next.
+    /// A queue that played to its end is taken off.
+    fn keep(&self, now: bool) {
+        let Some(path) = self.keep_path.lock().unwrap().clone() else { return };
+        match self.to_keep() {
+            ToKeep::Nothing => {}
+            ToKeep::Ended => {
+                if self.kept.lock().unwrap().take().is_some() {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+            ToKeep::Queue(new) => {
+                let mut kept = self.kept.lock().unwrap();
+                if kept.as_ref().is_some_and(|old| !old.outdated_by(&new, now)) {
+                    return;
+                }
+                match write_kept(&path, &new) {
+                    Ok(()) => *kept = Some(new),
+                    Err(e) => eprintln!("player: очередь не сохранена: {e}"),
+                }
+            }
+        }
+    }
+
     /// The pause button was pressed now (seen in Alice's log).
     pub fn note_button(&self) {
         *self.button_at.lock().unwrap() = Some(Instant::now());
@@ -463,6 +624,7 @@ impl Player {
         self.core_pause_hold.lock().unwrap().is_some_and(|until| Instant::now() < until)
     }
 
+    /// The core asked for the state just now: it follows this music (it polls about once a second while it does).
     pub fn note_core_poll(&self) {
         *self.core_poll.lock().unwrap() = Some(Instant::now());
     }
@@ -608,13 +770,14 @@ fn run_queue(client: &Client, make_sink: &MakeSink, notify: &Notify, session: &A
     let ahead: Ahead = Arc::new(Mutex::new(None));
     let mut fails = 0;
     loop {
-        let (track, index) = {
-            let q = session.queue.lock().unwrap();
+        let (track, index, from_ms) = {
+            let mut q = session.queue.lock().unwrap();
             if q.retired {
                 break;
             }
+            let from_ms = std::mem::take(&mut q.start_ms);
             match q.tracks.get(q.index) {
-                Some(t) => (t.clone(), q.index),
+                Some(t) => (t.clone(), q.index, from_ms),
                 None => break,
             }
         };
@@ -626,7 +789,7 @@ fn run_queue(client: &Client, make_sink: &MakeSink, notify: &Notify, session: &A
         *began.lock().unwrap() = Some(Instant::now());
         // A bad stretch of a stream can break the decoder: that is one failed track, not the end of the plugin.
         let (playing, opening) = (&track, &open);
-        let outcome = panic::catch_unwind(AssertUnwindSafe(move || play_track(client, playing, flags, opening, 0, ready)))
+        let outcome = panic::catch_unwind(AssertUnwindSafe(move || play_track(client, playing, flags, opening, from_ms, ready)))
             .unwrap_or_else(|payload| Outcome::Failed(format!("сбой декодера: {}", panic_text(payload.as_ref()))));
         let mut q = session.queue.lock().unwrap();
         // A stop or a newer request came while the track played, or while it was being opened or played out.
@@ -745,7 +908,61 @@ mod tests {
     }
 
     fn queue(tracks: Vec<Track>) -> Queue {
-        Queue { tracks, index: 0, advance: 0, error: None, running: true, retired: false, radio: true, filling: false, repeat: false }
+        Queue { tracks, index: 0, advance: 0, error: None, running: true, retired: false, radio: true, filling: false, repeat: false, start_ms: 0 }
+    }
+
+    #[test]
+    fn a_kept_queue_goes_on_where_it_was() {
+        let kept = Kept { ids: vec![1, 2, 3, 4], index: 1, position_ms: 61_000, paused: false, radio: true, name: "b".into(), at: 0 };
+        // The ids that still play, in their order.
+        assert_eq!(kept.place_in(&[track(1, "a"), track(2, "b"), track(3, "c")]), Some((1, 61_000)));
+        // The track itself does not play any more: the next of the kept ones, from its start.
+        assert_eq!(kept.place_in(&[track(1, "a"), track(3, "c"), track(4, "d")]), Some((1, 0)));
+        // Only the ones before it are left: nothing to go on with.
+        assert_eq!(kept.place_in(&[track(1, "a")]), None);
+        assert_eq!(kept.place_in(&[]), None);
+    }
+
+    #[test]
+    fn the_queue_is_kept_on_disk_and_read_back() {
+        let dir = std::env::temp_dir().join(format!("sc-keep-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("queue.json");
+        let _ = std::fs::remove_file(&path);
+        let p = player();
+        p.keep_in(path.clone());
+        assert!(p.kept().is_none(), "nothing kept yet");
+        let mut q = queue((1..=30).map(|i| track(i, &format!("t{i}"))).collect());
+        q.index = 25;
+        let session = Arc::new(Session { flags: Flags::new(), queue: Mutex::new(q) });
+        session.flags.position_ms.store(61_000, Ordering::Release);
+        *p.current.lock().unwrap() = Some(session.clone());
+        p.keep(false);
+        let k = p.kept().unwrap();
+        assert_eq!((k.ids.first(), k.ids.len()), (Some(&6), 25), "twenty tracks before the current one and the rest after it");
+        assert_eq!((k.ids[k.index], k.position_ms, k.paused, k.radio), (26, 61_000, false, true));
+        // A few seconds on: not written again. A pause is written at once, with its place.
+        session.flags.position_ms.store(70_000, Ordering::Release);
+        p.keep(false);
+        assert_eq!(p.kept().unwrap().position_ms, 61_000);
+        session.flags.paused.store(true, Ordering::Release);
+        p.keep(false);
+        assert_eq!((p.kept().unwrap().paused, p.kept().unwrap().position_ms), (true, 70_000));
+        // A stop writes the exact place, and the next run reads it.
+        session.flags.position_ms.store(71_500, Ordering::Release);
+        assert!(p.stop());
+        let next = player();
+        next.keep_in(path.clone());
+        let k = next.kept().expect("the next run reads the kept queue");
+        assert_eq!((k.ids[k.index], k.position_ms, k.name.as_str()), (26, 71_500, "t26"));
+        // A queue that played to its end leaves nothing to go on with.
+        let mut done = queue(vec![track(1, "a")]);
+        done.index = 1;
+        done.running = false;
+        *next.current.lock().unwrap() = Some(Arc::new(Session { flags: Flags::new(), queue: Mutex::new(done) }));
+        next.keep(false);
+        assert!(next.kept().is_none() && !path.exists(), "the kept queue is taken off");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn ids(q: &Queue) -> Vec<u64> {

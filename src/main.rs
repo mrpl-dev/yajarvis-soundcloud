@@ -33,6 +33,11 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 const COMMAND_SEARCH_WAIT: Duration = Duration::from_millis(1600);
 /// Values of the proxy setting that mean «no proxy»: the panel keeps a password field when it is left empty.
 const NO_PROXY: &[&str] = &["нет", "-", "без прокси", "direct", "none", "off"];
+/// The queue is kept in the plugin's own folder (the core starts it in `plugins/soundcloud/data`, which an update of
+/// the plugin leaves as it is), next to the client_id.
+const KEPT_QUEUE: &str = "queue.json";
+/// A queue kept this recently (a stop, an update of the plugin) makes a bare «продолжи» the plugin's.
+const KEPT_RECENT: Duration = Duration::from_secs(10 * 60);
 
 fn proxy_of(settings: &Map<String, Value>) -> String {
     let proxy = settings.get("proxy").and_then(Value::as_str).unwrap_or("").trim();
@@ -62,6 +67,8 @@ impl SoundCloud {
         });
         let notify: Notify = Arc::new(earcon::play);
         let player = Player::new(client, make_sink, notify);
+        // «Продолжи» goes on where the music was, also after an update of the plugin or a reboot.
+        player.keep_in(PathBuf::from(KEPT_QUEUE));
         // Alice hears through the music when «Джарвис» does not: her requests and the pause button reach the music.
         alice::watch(player.clone());
         let this = Self {
@@ -139,15 +146,17 @@ impl SoundCloud {
     async fn command(&self, phrase: String) -> Result<Value, String> {
         let mut ctx = self.memory.lock().unwrap().context(self.player.busy());
         ctx.likes = self.player.client().has_profile();
+        ctx.kept = self.player.kept().is_some_and(|k| k.age() < KEPT_RECENT);
         let parsed = voice::parse(&phrase, ctx);
         // The phrases the plugin takes; with «Подробный журнал» every phrase, taken or not: whether a phrase reached
         // the plugin at all is the first question when it fails.
         if parsed.is_some() || self.verbose.load(Ordering::Acquire) {
             eprintln!(
-                "soundcloud: фраза «{phrase}» (играет: {}, недавно: {}, ждёт название: {}) → {}",
+                "soundcloud: фраза «{phrase}» (играет: {}, недавно: {}, ждёт название: {}, очередь сохранена: {}) → {}",
                 ctx.playing,
                 ctx.recent,
                 ctx.awaiting,
+                ctx.kept,
                 parsed.as_ref().map_or_else(|| "не моя".to_owned(), |v| format!("{v:?}"))
             );
         }
@@ -183,6 +192,15 @@ impl SoundCloud {
                 self.memory.lock().unwrap().used();
                 let kind = if shuffle { "liked_shuffle" } else { "liked" };
                 search_and_play(self.player.clone(), "моё любимое".to_owned(), kind.to_owned(), COMMAND_SEARCH_WAIT, "Включаю ваше любимое.").await
+            }
+            Voice::PlayFresh => {
+                self.memory.lock().unwrap().used();
+                search_and_play(self.player.clone(), "новинки подписок".to_owned(), "fresh".to_owned(), COMMAND_SEARCH_WAIT, "Собираю новинки ваших подписок.").await
+            }
+            // Nothing on to go on with: the queue kept at a stop or by the last run.
+            Voice::Resume if !self.player.busy() => {
+                self.memory.lock().unwrap().used();
+                restore(self.player.clone()).await
             }
             other => {
                 self.memory.lock().unwrap().used();
@@ -326,6 +344,22 @@ async fn related(player: Arc<Player>) -> String {
         Ok(Ok(Err(why))) => format!("{}.", sentence(&why)),
         Ok(Err(_)) => "В SoundCloud не получилось: что-то сломалось.".to_owned(),
         Err(_) => "Ищу похожее в SoundCloud.".to_owned(),
+    }
+}
+
+/// «Продолжи» with nothing on: the queue kept at a stop or by the last run of the plugin goes on where it was. A slow
+/// answer says so and the music starts when the tracks are read.
+async fn restore(player: Arc<Player>) -> String {
+    if player.kept().is_none() {
+        return NOTHING_PLAYS.to_owned();
+    }
+    let job = tokio::task::spawn_blocking(move || provider::restore(&player));
+    match tokio::time::timeout(COMMAND_SEARCH_WAIT, job).await {
+        Ok(Ok(Ok(Some(track)))) => format!("Продолжаю: {}.", track.name()),
+        Ok(Ok(Ok(None))) => "Продолжать нечего: сохранённые треки больше не играются.".to_owned(),
+        Ok(Ok(Err(why))) => format!("{}.", sentence(&why)),
+        Ok(Err(_)) => "В SoundCloud не получилось: что-то сломалось.".to_owned(),
+        Err(_) => "Продолжаю SoundCloud.".to_owned(),
     }
 }
 

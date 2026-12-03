@@ -1,0 +1,72 @@
+# Tests and builds the plugin for the Station on every push; a tag vX.Y.Z also publishes the release with the
+# archive the catalog installs (jarvis-plugin-arm64.zip) and the version's part of CHANGELOG.md as its notes.
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      # The Midi is aarch64 with a musl static binary; the GNU cross gcc is only the linker (as in docker/Dockerfile).
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: aarch64-linux-gnu-gcc
+      CC_aarch64_unknown_linux_musl: aarch64-linux-gnu-gcc
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust and the arm64 linker
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add aarch64-unknown-linux-musl
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-
+
+      - name: Unit tests
+        run: cargo test --locked --lib
+
+      - name: Build for the Station
+        run: |
+          cargo build --locked --release --target aarch64-unknown-linux-musl --bin soundcloud
+          mkdir -p dist
+          cp target/aarch64-unknown-linux-musl/release/soundcloud dist/soundcloud
+          python3 scripts/pack.py
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jarvis-plugin-arm64
+          path: dist/jarvis-plugin-arm64.zip
+
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          manifest=$(python3 -c 'import json; print(json.load(open("plugin.json"))["version"])')
+          if [ "$manifest" != "$version" ]; then
+            echo "the tag says $version, plugin.json says $manifest" >&2
+            exit 1
+          fi
+          awk -v v="$version" 'index($0, "## " v ":") == 1 { on = 1; next } /^## / { on = 0 } on' CHANGELOG.md > notes.md
+          if [ ! -s notes.md ]; then
+            echo "no part for $version in CHANGELOG.md" >&2
+            exit 1
+          fi
+          gh release create "$GITHUB_REF_NAME" dist/jarvis-plugin-arm64.zip --title "SoundCloud $version" --notes-file notes.md --latest

@@ -14,6 +14,8 @@ pub enum Voice {
     Play { query: String, kind: &'static str },
     /// «Моё любимое»: the likes of the owner's profile, in order or shuffled.
     PlayLiked { shuffle: bool },
+    /// «Новинки подписок»: the newest tracks of the accounts the owner's profile follows.
+    PlayFresh,
     /// «Включи саундклауд» with nothing to play: go on if paused, else ask what.
     PlayWhat,
     Pause,
@@ -182,6 +184,8 @@ pub struct Context {
     pub awaiting: bool,
     /// A profile is set in the settings: «моё любимое» is the plugin's even before it is used.
     pub likes: bool,
+    /// Its queue was kept a moment ago (stopped, or the plugin restarted by an update): a bare «продолжи» is ours.
+    pub kept: bool,
 }
 
 /// When the plugin was last used and last asked what to play; the source of `Context::recent` and `awaiting`.
@@ -194,7 +198,7 @@ pub struct Memory {
 impl Memory {
     pub fn context(&self, playing: bool) -> Context {
         let within = |at: Option<Instant>, span: Duration| at.is_some_and(|t| t.elapsed() < span);
-        Context { playing, recent: within(self.used, RECENT), awaiting: within(self.asked, AWAIT), likes: false }
+        Context { playing, recent: within(self.used, RECENT), awaiting: within(self.asked, AWAIT), likes: false, kept: false }
     }
 
     /// A request was handled (played, paused, stopped...): the question «Что включить?» is answered.
@@ -237,7 +241,7 @@ pub fn parse(phrase: &str, ctx: Context) -> Option<Voice> {
         return None;
     }
     if words.iter().any(|w| w == "soundcloud") {
-        return liked(&words, LIKED).or_else(|| with_service(&words));
+        return liked(&words, LIKED).or_else(|| fresh(&words, FRESH)).or_else(|| with_service(&words));
     }
     // Without the service's name: the short controls while the plugin's own music is on, «моё любимое», then a
     // request to play while it is the one in use, then the answer to «Что включить?».
@@ -246,13 +250,17 @@ pub fn parse(phrase: &str, ctx: Context) -> Option<Voice> {
             return Some(control);
         }
     }
+    // The queue was kept a moment ago: «(Джарвис,) продолжи (музыку)» goes on with it, «продолжи рассказ» is not ours.
+    if ctx.kept && !ctx.playing && control(&words) == Some(Voice::Resume) && words.iter().all(|w| FILLER.contains(&w.as_str()) || CONTROL_WORDS.contains(&w.as_str())) {
+        return Some(Voice::Resume);
+    }
     // «Мои лайки» may be YouTube's: without the service's name only the plugin's own phrase, unless it is in use.
     if ctx.playing || ctx.recent {
-        if let Some(liked) = liked(&words, LIKED) {
+        if let Some(liked) = liked(&words, LIKED).or_else(|| fresh(&words, FRESH)) {
             return Some(liked);
         }
     } else if ctx.likes {
-        if let Some(liked) = liked(&words, LIKED_OWN) {
+        if let Some(liked) = liked(&words, LIKED_OWN).or_else(|| fresh(&words, FRESH_OWN)) {
             return Some(liked);
         }
     }
@@ -306,6 +314,31 @@ fn liked(words: &[String], phrases: &[&str]) -> Option<Voice> {
         }
     }
     phrases.contains(&rest.join(" ").as_str()).then_some(Voice::PlayLiked { shuffle })
+}
+
+/// «Новинки», «новинки моих подписок», «новое от подписок» once the verbs, «мои», «от», «из» and the service's name
+/// are left out.
+const FRESH: &[&str] = &[
+    "новинки", "новинки подписок", "новое подписок", "новые треки", "новые треки подписок", "свежее", "свежее подписок", "подписки", "новинки подписки",
+];
+/// The ones that are the plugin's even when it is not in use (a profile is set): «включи новинки» alone may be
+/// Alice's or YouTube's, «подписки» too.
+const FRESH_OWN: &[&str] = &["новинки подписок", "новое подписок", "новые треки подписок", "свежее подписок"];
+
+/// «(Включи) новинки (моих) подписок (на саундклауд)»: one of `phrases` once the rest is left out.
+fn fresh(words: &[String], phrases: &[&str]) -> Option<Voice> {
+    let rest: Vec<&str> = words
+        .iter()
+        .flat_map(|w| w.split('-'))
+        .filter(|w| !w.is_empty() && !(PLAY_VERBS.contains(w) || FILLER.contains(w) || PREPOSITIONS.contains(w)))
+        .filter(|w| !matches!(*w, "soundcloud" | "от" | "моих" | "у"))
+        .collect();
+    phrases.contains(&rest.join(" ").as_str()).then_some(Voice::PlayFresh)
+}
+
+/// The core's request to play (`play_music`) asks for «новинки» of the subscriptions.
+pub fn fresh_query(query: &str) -> bool {
+    fresh(&words(query), FRESH).is_some()
 }
 
 /// «Включи тбили» with no service name, while the plugin is the one in use.
@@ -889,13 +922,47 @@ mod tests {
     }
 
     #[test]
+    fn the_newest_of_the_subscriptions() {
+        let with_profile = |phrase: &str| super::parse(phrase, Context { likes: true, ..Context::default() });
+        for phrase in ["включи новинки на саундклауд", "саундклауд новинки моих подписок", "поставь новое от подписок на soundcloud", "включи мои подписки на саундклауде"] {
+            assert_eq!(parse(phrase, false), Some(Voice::PlayFresh), "{phrase}");
+        }
+        // A profile is set: the long phrase without the name; «включи новинки» alone may be Alice's.
+        assert_eq!(with_profile("включи новинки моих подписок"), Some(Voice::PlayFresh));
+        assert_eq!(with_profile("включи новое из подписок"), Some(Voice::PlayFresh));
+        assert_eq!(with_profile("включи новинки"), None);
+        assert_eq!(with_profile("включи подписки"), None);
+        // In use: the short forms too.
+        assert_eq!(parse_recent("включи новинки"), Some(Voice::PlayFresh));
+        // A title with the words in it is a title.
+        assert_eq!(parse("саундклауд новые треки linkin park", false), play("новые треки linkin park"));
+        assert!(fresh_query("новинки подписок") && fresh_query("новинки") && !fresh_query("новинки кино"));
+    }
+
+    #[test]
+    fn a_kept_queue_goes_on_with_a_bare_resume() {
+        let kept = |phrase: &str| super::parse(phrase, Context { kept: true, ..Context::default() });
+        for phrase in ["продолжи", "продолжи музыку", "ну продолжай", "продолжи песню"] {
+            assert_eq!(kept(phrase), Some(Voice::Resume), "{phrase}");
+        }
+        // Not the music's.
+        for phrase in ["продолжи рассказ", "продолжи мысль", "пауза", "дальше"] {
+            assert_eq!(kept(phrase), None, "{phrase}");
+        }
+        // Nothing kept: «продолжи» is the core's or Alice's.
+        assert_eq!(super::parse("продолжи", Context::default()), None);
+        // The service named: always ours, kept or not (the plugin then says whether there is anything to go on with).
+        assert_eq!(super::parse("саундклауд продолжи", Context::default()), Some(Voice::Resume));
+    }
+
+    #[test]
     fn memory_ages() {
         let mut m = Memory::default();
         assert_eq!(m.context(false), Context::default());
         m.asked();
-        assert_eq!(m.context(false), Context { playing: false, recent: true, awaiting: true, likes: false });
+        assert_eq!(m.context(false), Context { playing: false, recent: true, awaiting: true, likes: false, kept: false });
         m.used();
-        assert_eq!(m.context(true), Context { playing: true, recent: true, awaiting: false, likes: false }, "a request answers the question");
+        assert_eq!(m.context(true), Context { playing: true, recent: true, awaiting: false, likes: false, kept: false }, "a request answers the question");
         m.used = Some(Instant::now() - RECENT - Duration::from_secs(1));
         m.asked = Some(Instant::now() - AWAIT - Duration::from_secs(1));
         assert_eq!(m.context(false), Context::default(), "long ago is not recent");

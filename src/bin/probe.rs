@@ -3,9 +3,11 @@
 //!   probe net                              does soundcloud.com / api-v2 answer (through SC_PROXY, when set)
 //!   probe search <phrase>                  playable tracks for the phrase, originals first
 //!   probe likes <profile link or name>     the liked tracks of an open profile
+//!   probe fresh <profile link or name>     the newest tracks of the accounts it follows («новинки»)
 //!   probe playlists <profile> [name]       its open playlists, and the one a name picks
 //!   probe related <phrase>                 the first hit of the search and the tracks SoundCloud calls related to it
 //!   probe resolve <link>                   a track / playlist / user link
+//!   probe api <path> [key=value ...]       an api-v2 answer as it is (PROBE_MAX characters of it, 6000)
 //!   probe stream <phrase or link> [--bytes N] [--from-ms MS] [--save FILE]
 //!                                          opens the first track's stream, reads N bytes (1 MB) and says what they are
 //!   probe play <phrase or link> [--from-ms MS] [--secs N] [--wav FILE]
@@ -39,9 +41,11 @@ fn main() {
         Some("resolve") if args.len() > 1 => resolve(&Client::new(cache, &proxy), &args[1]),
         Some("related") if args.len() > 1 => related(&Client::new(cache, &proxy), &args[1..].join(" ")),
         Some("likes") if args.len() > 1 => likes(&Client::new(cache, &proxy), &args[1]),
+        Some("fresh") if args.len() > 1 => fresh(&Client::new(cache, &proxy), &args[1]),
         Some("playlists") if args.len() > 1 => playlists(&Client::new(cache, &proxy), &args[1], &args[2..].join(" ")),
         Some("stream") if args.len() > 1 => stream(&Client::new(cache, &proxy), &args[1..]),
         Some("play") if args.len() > 1 => play(&Client::new(cache, &proxy), &args[1..]),
+        Some("api") if args.len() > 1 => api(&Client::new(cache, &proxy), &args[1], &args[2..]),
         _ => {
             eprintln!("usage: probe net | search <phrase> | related <phrase> | resolve <link> | stream <phrase or link> [--bytes N] [--from-ms MS] [--save FILE] | play <phrase or link> [--from-ms MS] [--secs N] [--wav FILE]");
             std::process::exit(2);
@@ -77,12 +81,36 @@ fn search(client: &Client, phrase: &str) -> soundcloud_plugin::Res<()> {
     Ok(())
 }
 
+/// An api-v2 path as SoundCloud answers it: `key=value` arguments go to the query; a long answer is cut.
+fn api(client: &Client, path: &str, params: &[String]) -> soundcloud_plugin::Res<()> {
+    let pairs: Vec<(&str, &str)> = params.iter().filter_map(|p| p.split_once('=')).collect();
+    let started = Instant::now();
+    let v = client.get(path, &pairs)?;
+    let text = serde_json::to_string_pretty(&v)?;
+    let max = std::env::var("PROBE_MAX").ok().and_then(|m| m.parse().ok()).unwrap_or(6000);
+    println!("{path}: {} ms, {} bytes", started.elapsed().as_millis(), text.len());
+    println!("{}", text.chars().take(max).collect::<String>());
+    Ok(())
+}
+
 /// The tracks a profile liked that the plugin would play for «моё любимое».
 fn likes(client: &Client, profile: &str) -> soundcloud_plugin::Res<()> {
     let started = Instant::now();
     let (name, tracks) = client.likes(profile, 200)?;
     println!("likes of {name}: {} ms", started.elapsed().as_millis());
     show(&tracks, 10);
+    Ok(())
+}
+
+/// What «новинки» would play for a profile: the newest tracks of the accounts it follows.
+fn fresh(client: &Client, profile: &str) -> soundcloud_plugin::Res<()> {
+    let started = Instant::now();
+    let (name, tracks) = client.fresh(profile)?;
+    println!("fresh of {name}: {} ms", started.elapsed().as_millis());
+    for t in tracks.iter().take(10) {
+        println!("  {}  {}", t.created_at.as_deref().unwrap_or("?"), t.name());
+    }
+    println!("{} track(s)", tracks.len());
     Ok(())
 }
 

@@ -13,6 +13,7 @@ use crate::{
     Res, pick,
     player::{Player, Radio},
     sc::{self, Client, MIN_ARTIST_TRACKS, Track},
+    voice,
 };
 
 /// The plugin's id in `plugin.json`: what the core calls the source.
@@ -30,9 +31,16 @@ pub struct Found {
     pub radio: Radio,
 }
 
-/// What to play for a request: a link, an album, a playlist, an artist, tracks by their name, or the owner's likes
-/// (`kind` "liked" / "liked_shuffle").
+/// What to play for a request: a link, an album, a playlist, an artist, a genre or a mood, tracks by their name,
+/// the owner's likes (`kind` "liked" / "liked_shuffle"), or the newest tracks of the accounts the owner follows
+/// ("fresh").
 pub fn find(client: &Client, query: &str, kind: &str) -> Res<Found> {
+    if kind == "fresh" {
+        let (name, tracks) = client.my_fresh()?;
+        eprintln!("soundcloud: новинки подписок {name}: {} треков", tracks.len());
+        // When they run out, more like the last ones.
+        return Ok(Found { tracks, radio: Radio::AtEnd });
+    }
     if kind == "liked" || kind == "liked_shuffle" {
         let (name, mut tracks) = client.my_likes()?;
         eprintln!("soundcloud: любимое {name}: {} треков{}", tracks.len(), if kind == "liked_shuffle" { " вперемешку" } else { "" });
@@ -52,6 +60,17 @@ pub fn find(client: &Client, query: &str, kind: &str) -> Res<Found> {
         "album" => Ok(Found { tracks: client.search_album(query)?, radio: Radio::Off }),
         "playlist" => Ok(Found { tracks: playlist_named(client, query)?, radio: Radio::Off }),
         _ => {
+            // «Включи техно», «что-нибудь спокойное»: SoundCloud's tag, not the words in titles.
+            if let Some(tag) = pick::genre(query) {
+                match client.tag_tracks(tag) {
+                    Ok(tracks) if tracks.len() >= MIN_ARTIST_TRACKS => {
+                        eprintln!("soundcloud: «{query}» — жанр или настроение «{tag}», {} треков", tracks.len());
+                        return Ok(Found { tracks, radio: Radio::AtEnd });
+                    }
+                    Ok(tracks) => eprintln!("soundcloud: «{query}» — по тегу «{tag}» играется треков: {}, ищу как название", tracks.len()),
+                    Err(e) => eprintln!("soundcloud: тег «{tag}»: {e}"),
+                }
+            }
             // A name said in Russian is often written in Latin letters on SoundCloud («линкин парк» is LINKIN PARK):
             // the query as said and in Latin letters, the artist and the tracks, are looked up at once.
             let latin = pick::latin_query(query);
@@ -241,6 +260,24 @@ fn play(player: &Arc<Player>, query: &str, kind: &str) -> Result<Value, String> 
     Ok(json!({"value": track_json(&first), "state": remote(player)}))
 }
 
+/// Goes on with the queue kept on disk (`Player::kept`) where it was: «продолжи» after a stop, an update of the
+/// plugin, a restart of the core or a reboot. The track it goes on with; `None` when nothing is kept or none of the
+/// kept tracks plays any more. Blocks for the network (the tracks are read again by their ids, a second or two).
+pub fn restore(player: &Arc<Player>) -> Result<Option<Track>, String> {
+    let Some(kept) = player.kept() else { return Ok(None) };
+    let ticket = player.begin();
+    let tracks = player.client().by_ids(&kept.ids).map_err(|e| failed(e.as_ref()))?;
+    let Some((index, from_ms)) = kept.place_in(&tracks) else {
+        eprintln!("soundcloud: из сохранённой очереди ничего не играется");
+        return Ok(None);
+    };
+    let track = tracks[index].clone();
+    eprintln!("soundcloud: продолжаю сохранённую очередь: {}, {}:{:02}, трек {} из {}", track.name(), from_ms / 60_000, from_ms / 1000 % 60, index + 1, tracks.len());
+    let radio = if kept.radio { Radio::AtEnd } else { Radio::Off };
+    player.start_at(tracks, &ticket, radio, index, from_ms).ok_or("отменено: пришёл другой запрос")?;
+    Ok(Some(track))
+}
+
 /// An answer with a yes / no and the state after it.
 fn done(player: &Player, value: bool) -> Result<Value, String> {
     Ok(json!({"value": value, "state": remote(player)}))
@@ -268,7 +305,9 @@ pub fn handle(player: &Arc<Player>, op: &str, args: &Value) -> Result<Value, Str
                 eprintln!("soundcloud: ядро: «{query}» уже играет ({}), подхватываю", current.name());
                 return Ok(json!({"value": track_json(&current), "state": remote(player)}));
             }
-            play(player, &query, "any")
+            // The model asks for «новинки» of the subscriptions in words: the profile's, when one is set.
+            let kind = if player.client().has_profile() && voice::fresh_query(&query) { "fresh" } else { "any" };
+            play(player, &query, kind)
         }
         "play_id" => {
             let id = text("id");
@@ -339,7 +378,13 @@ pub fn handle(player: &Arc<Player>, op: &str, args: &Value) -> Result<Value, Str
             done(player, false)
         }
         "pause" => done(player, player.pause()),
-        "resume" => done(player, player.resume()),
+        // Nothing paused to go on with: the queue kept at a stop or by the last run of the plugin (the panel's play
+        // button on its card, «продолжи» the core heard).
+        "resume" if player.resume() => done(player, true),
+        "resume" => {
+            let restored = restore(player)?;
+            done(player, restored.is_some())
+        }
         "stop" => done(player, player.stop()),
         "next" => done(player, player.skip(1)),
         "prev" => done(player, player.skip(-1)),

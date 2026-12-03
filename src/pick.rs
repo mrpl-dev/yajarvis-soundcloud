@@ -329,10 +329,93 @@ pub fn like_seed(seed: &Track, related: Vec<Track>) -> Vec<Track> {
     kept
 }
 
+/// Genres and moods as they are said, and their SoundCloud tags (`Client::tag_tracks`).
+const GENRES: &[(&[&str], &str)] = &[
+    (&["техно", "techno"], "techno"),
+    (&["хаус", "house"], "house"),
+    (&["дип хаус", "deep house"], "deep house"),
+    (&["транс", "trance"], "trance"),
+    (&["драм н бейс", "драм н бэйс", "драм энд бейс", "драмнбейс", "днб", "dnb", "drum and bass"], "drum & bass"),
+    (&["дабстеп", "dubstep"], "dubstep"),
+    (&["электроника", "электронику", "электронная", "электронную", "electronic"], "electronic"),
+    (&["эмбиент", "амбиент", "ambient"], "ambient"),
+    (&["лоуфай", "лофай", "лоу фай", "lofi", "lo fi"], "lofi"),
+    (&["фонк", "phonk"], "phonk"),
+    (&["рок", "rock"], "rock"),
+    (&["метал", "металл", "metal"], "metal"),
+    (&["панк", "punk"], "punk"),
+    (&["инди", "indie"], "indie"),
+    (&["поп", "попсу", "попса", "pop"], "pop"),
+    (&["рэп", "реп", "rap"], "rap"),
+    (&["хип хоп", "хипхоп", "hip hop"], "hip-hop"),
+    (&["русский рэп", "русский реп", "русский хип хоп"], "русский рэп"),
+    (&["джаз", "jazz"], "jazz"),
+    (&["блюз", "blues"], "blues"),
+    (&["классика", "классику", "классическая", "классическую"], "classical"),
+    (&["регги", "reggae"], "reggae"),
+    (&["соул", "soul"], "soul"),
+    (&["фанк", "funk"], "funk"),
+    (&["диско", "disco"], "disco"),
+    (&["кантри", "country"], "country"),
+    (&["трэп", "треп", "trap"], "trap"),
+    (&["синтвейв", "синтвэйв", "synthwave"], "synthwave"),
+    (&["хардстайл", "hardstyle"], "hardstyle"),
+    (&["шансон"], "шансон"),
+    // Moods.
+    (&["спокойное", "спокойную", "спокойная", "спокойные", "чилл", "чил", "chill"], "chill"),
+    (&["расслабляющее", "расслабляющую", "релакс", "для релакса", "для отдыха"], "relax"),
+    (&["для сна", "перед сном", "колыбельную"], "sleep"),
+    (&["для учебы", "для работы", "для концентрации", "для фокуса"], "study"),
+    (&["для тренировки", "для спорта", "для бега", "для зала", "для качалки"], "workout"),
+    (&["для вечеринки", "для тусовки", "тусовочное", "тусовочную"], "party"),
+    (&["танцевальное", "танцевальную", "танцевальная", "танцевальные"], "dance"),
+    (&["грустное", "грустную", "грустная", "грустные", "печальное", "печальную"], "sad"),
+    (&["веселое", "веселую", "веселая", "веселые", "бодрое", "бодрую", "позитивное", "позитивную"], "happy"),
+    (&["романтичное", "романтичную", "романтическое", "романтическую", "для романтики"], "romantic"),
+    (&["энергичное", "энергичную"], "energetic"),
+    (&["для медитации", "медитативное", "медитативную"], "meditation"),
+    (&["новогоднее", "новогоднюю", "новогодние"], "christmas"),
+];
+/// Words around a genre that are not part of it: «включи что-нибудь спокойное», «музыку в стиле техно».
+const GENRE_FILLER: &[&str] = &[
+    "музыку", "музыка", "музыки", "музычку", "музон", "жанр", "жанра", "жанре", "стиле", "стиль", "в", "трек", "треки", "песни", "песню", "что", "нибудь", "то",
+    "какую", "какое", "немного", "чуть", "пожалуйста", "мне", "ну", "давай",
+];
+
+/// The SoundCloud tag of a request that names only a genre or a mood: «техно», «что-нибудь спокойное», «музыку для
+/// сна». `None` for anything else: a title, an artist, a genre with more words to it («техно 90-х»).
+pub fn genre(query: &str) -> Option<&'static str> {
+    let plain = query.to_lowercase().replace('ё', "е").replace('-', " ");
+    let words: Vec<&str> = plain.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty() && !GENRE_FILLER.contains(w)).collect();
+    let said = words.join(" ");
+    GENRES.iter().find(|(names, _)| names.contains(&said.as_str())).map(|(_, tag)| *tag)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::sc::User;
+
+    #[test]
+    fn a_genre_or_a_mood_said_alone() {
+        for (said, tag) in [
+            ("техно", "techno"),
+            ("в стиле техно", "techno"),
+            ("что-нибудь спокойное", "chill"),
+            ("музыку для сна", "sleep"),
+            ("хип-хоп", "hip-hop"),
+            ("русский рэп", "русский рэп"),
+            ("драм-н-бейс", "drum & bass"),
+            ("грустную музыку", "sad"),
+            ("Классику", "classical"),
+        ] {
+            assert_eq!(genre(said), Some(tag), "{said}");
+        }
+        // A title, an artist, a genre with more to it: searched as said.
+        for said in ["тбили", "кто там", "linkin park", "техно 90-х", "рок н ролл", "спокойной ночи", "музыку"] {
+            assert_eq!(genre(said), None, "{said}");
+        }
+    }
 
     fn track(author: &str, title: &str) -> Track {
         let mut t = Track::from_id(1);

@@ -20,7 +20,7 @@ def frame(value) -> bytes:
 
 
 class Plugin:
-    def __init__(self):
+    def __init__(self, log_name="protocol-test.log"):
         (ROOT / "dist").mkdir(exist_ok=True)
         # Alice's log as the plugin finds it on the speaker; the test writes her lines into it.
         self.maind = ROOT / "dist" / "fake-maind.log"
@@ -36,7 +36,8 @@ class Plugin:
             "-w", "/src/dist", "yajarvis-sc-build",
             "sh", "-c", "cd /src && cargo build -q --bin soundcloud && cd /src/dist && exec /target/debug/soundcloud",
         ]
-        self.log = open(ROOT / "protocol-test.log", "wb")
+        self.log_path = ROOT / log_name
+        self.log = open(self.log_path, "wb")
         self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log, env={**os.environ, "MSYS_NO_PATHCONV": "1"})
 
     def send(self, value):
@@ -78,6 +79,19 @@ class Plugin:
             for line in lines:
                 f.write(line + "\n")
 
+    def init(self, **settings):
+        self.send({"method": "init", "params": {"api": 1, "settings": {"proxy": "", "originals": "да", "volume": 100, **settings}, "info": {"model": "midi"}}})
+        return self.read()
+
+    def shutdown(self):
+        """Ends the plugin the way the core does; its log as text."""
+        self.send({"method": "shutdown"})
+        time.sleep(1)
+        self.proc.stdin.close()
+        self.proc.wait(timeout=30)
+        self.log.close()
+        return self.log_path.read_text(encoding="utf-8", errors="replace")
+
     def alice_media(self, *lines):
         """Lines as Alice's media player writes them to mediad.log."""
         with open(self.mediad, "a", encoding="utf-8") as f:
@@ -111,10 +125,14 @@ def status_of(p):
     return answer or ""
 
 
+KEPT = ROOT / "dist" / "queue.json"
+
+
 def main():
+    # The queue kept by an earlier run would make «продолжи» the plugin's from the start.
+    KEPT.unlink(missing_ok=True)
     p = Plugin()
-    p.send({"method": "init", "params": {"api": 1, "settings": {"proxy": "", "originals": "да", "volume": 100}, "info": {"model": "midi"}}})
-    hello = p.read()
+    hello = p.init()
     tools = hello["result"]["tools"]
     check(tools == [], f"no tools of its own (the core gives play_music / music_control): {tools}")
 
@@ -376,12 +394,25 @@ def main():
     answer, _ = p.say("какая погода завтра")
     check(answer is None, "not ours with the verbose log either")
 
-    p.send({"method": "shutdown"})
-    time.sleep(1)
-    p.proc.stdin.close()
-    p.proc.wait(timeout=30)
-    p.log.close()
-    log = (ROOT / "protocol-test.log").read_text(encoding="utf-8", errors="replace")
+    # The queue is kept where it stopped: «продолжи» goes on from there, in this run and after a restart.
+    answer, _ = p.say("саундклауд стоп")
+    answer, _ = p.say("саундклауд тбили")
+    check(eventually(lambda: p.music("state")[0]["result"]["state"]["playing"]), "«саундклауд тбили» plays")
+    p.music("seek", delta=65, abs=True)
+    check(eventually(lambda: p.music("state")[0]["result"]["state"]["pos"] >= 64), "the music is a minute into the track")
+    kept_id = p.music("state")[0]["result"]["state"]["cur"]["ID"]
+    answer, _ = p.say("саундклауд стоп")
+    check(answer == "Остановил.", "«саундклауд стоп»")
+    kept = json.loads(KEPT.read_text(encoding="utf-8")) if KEPT.exists() else {}
+    print(f"     kept: track {kept.get('index', 0) + 1} of {len(kept.get('ids', []))}, {kept.get('position_ms', 0) / 1000:.0f} s, «{kept.get('name')}»")
+    check(f"sc:{kept.get('ids', [0])[kept.get('index', 0)]}" == kept_id and kept.get("position_ms", 0) >= 64_000, "the stop keeps the track and its place on disk")
+    answer, secs = p.say("продолжи")
+    print(f"     «продолжи» after the stop -> {answer!r} in {secs:.1f} s")
+    check((answer or "").startswith("Продолжаю"), "a bare «продолжи» right after the stop goes on with the kept queue")
+    check(eventually(lambda: (lambda s: s["playing"] and s["cur"]["ID"] == kept_id and s["pos"] >= 60)(p.music("state")[0]["result"]["state"])),
+          "the same track, from where it stopped")
+
+    log = p.shutdown()
     check("фраза «который час»" not in log, "a phrase that is not the plugin's stays out of the log by default")
     check("фраза «какая погода завтра»" in log and "→ не моя" in log, "with «Подробный журнал» every phrase is in the log")
     check("ключ доступа готов за" in log, "the client_id is fetched at the start, before the first request")
@@ -396,7 +427,43 @@ def main():
     check("Алиса: Pause → сделано" in log and "кнопка: пауза" in log, "Alice's stop (a pause) and the button are in the log")
     check("Алиса продолжила свою музыку вслед за нашей" in log, "Alice's music resumed by the button is put back on pause")
     check("Алиса: Pause → сделано" in log and "Джарвис передал Алисе: Resume → сделано" in log, "her pause and Jarvis's «продолжи» are in the log")
-    print(f"\n{'ALL OK' if not check.failed else str(check.failed) + ' FAILED'}; the plugin's log: protocol-test.log")
+    check("продолжаю сохранённую очередь" in log, "the kept queue is in the log")
+
+    # --- A new run of the plugin (an update, a restart of the core): the queue kept by the last one goes on.
+    p = Plugin("protocol-test-2.log")
+    p.init()
+    answer, secs = p.say("продолжи")
+    print(f"     «продолжи» after a restart -> {answer!r} in {secs:.1f} s")
+    check((answer or "").startswith("Продолжаю"), "after a restart a bare «продолжи» goes on with the kept queue")
+    check(eventually(lambda: (lambda s: s["playing"] and s["cur"]["ID"] == kept_id and s["pos"] >= 60)(p.music("state")[0]["result"]["state"])),
+          "after a restart: the same track, from where it was")
+    p.music("stop")
+
+    # «Новинки»: the newest tracks of the accounts an open profile follows (Skrillex follows about a hundred).
+    p.send({"method": "configure", "params": {"proxy": "", "originals": "да", "volume": 100, "profile": "skrillex"}})
+    p.read()
+    answer, secs = p.say("включи новинки моих подписок")
+    print(f"     «включи новинки моих подписок» -> {answer!r} in {secs:.1f} s")
+    check(answer in ("Включаю.", "Собираю новинки ваших подписок."), "a profile set: «включи новинки моих подписок» without the service's name")
+    check(eventually(lambda: p.music("state")[0]["result"]["state"]["playing"], secs=40), "the newest tracks of the subscriptions play")
+    p.music("stop")
+    reply, secs = p.music("play", query="новинки подписок")
+    print(f"     music play «новинки подписок» -> {reply.get('result', reply).get('value', {}).get('Title')!r} in {secs:.1f} s")
+    check(reply.get("result", {}).get("state", {}).get("playing") is True, "the core's play «новинки подписок» plays them too")
+    p.music("stop")
+
+    # A genre or a mood: SoundCloud's tag, not the words in titles.
+    answer, _ = p.say("саундклауд включи что-нибудь спокойное")
+    check(answer in ("Включаю.", "Ищу в SoundCloud: спокойное."), f"«саундклауд включи что-нибудь спокойное» -> {answer!r}")
+    check(eventually(lambda: p.music("state")[0]["result"]["state"]["playing"]), "a mood plays")
+    reply, _ = p.music("play", query="техно")
+    check(reply.get("result", {}).get("state", {}).get("playing") is True, "the core's play «техно» plays the genre")
+    p.music("stop")
+    log2 = p.shutdown()
+    check("сохранённая очередь:" in log2 and "продолжаю сохранённую очередь" in log2, "the new run read the kept queue and went on with it")
+    check("новинки подписок Skrillex: подписок" in log2, "«новинки» read the accounts the profile follows")
+    check("жанр или настроение «chill»" in log2 and "жанр или настроение «techno»" in log2, "«спокойное» and «техно» are played by their tags")
+    print(f"\n{'ALL OK' if not check.failed else str(check.failed) + ' FAILED'}; the plugin's logs: protocol-test.log, protocol-test-2.log")
     sys.exit(1 if check.failed else 0)
 
 

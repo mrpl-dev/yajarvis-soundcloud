@@ -102,6 +102,15 @@ pub const LIKES_MAX: usize = 200;
 /// added a moment ago shows up within this.
 const LIKES_FRESH: Duration = Duration::from_secs(10 * 60);
 
+/// How many of the profile's followings «новинки» looks at (the last followed first).
+const FOLLOWINGS_MAX: usize = 100;
+/// The newest tracks taken of each of them, and the most of all of them together.
+const FRESH_PER_ARTIST: usize = 5;
+pub const FRESH_MAX: usize = 100;
+/// The tracks of a genre or a mood: this many pages of 20 are read at once, the most played of them are played.
+const TAG_PAGES: usize = 3;
+const TAG_TAKE: usize = 40;
+
 /// The likes last read: whose (the profile's link), when, the profile's name and the tracks.
 struct LikesCache {
     link: String,
@@ -190,6 +199,9 @@ pub struct Track {
     /// How many times it was played on SoundCloud: a song people listen to, not a joke about it.
     #[serde(default)]
     pub playback_count: Option<u64>,
+    /// When it was uploaded, «2025-04-28T14:50:11Z»: «новинки» go newest first.
+    #[serde(default)]
+    pub created_at: Option<String>,
 }
 
 impl Track {
@@ -206,6 +218,7 @@ impl Track {
             permalink_url: None,
             artwork_url: None,
             playback_count: None,
+            created_at: None,
         }
     }
 
@@ -400,6 +413,8 @@ pub struct Client {
     likes_cache: Arc<Mutex<Option<LikesCache>>>,
     /// Its playlists (the profile's link, when, (id, title)), kept the same way.
     playlists_cache: Arc<Mutex<Option<(String, Instant, Vec<(u64, String)>)>>>,
+    /// The newest tracks of the accounts it follows («новинки»), kept the same way.
+    fresh_cache: Arc<Mutex<Option<LikesCache>>>,
 }
 
 impl Client {
@@ -426,6 +441,7 @@ impl Client {
             profile: Arc::new(Mutex::new(String::new())),
             likes_cache: Arc::new(Mutex::new(None)),
             playlists_cache: Arc::new(Mutex::new(None)),
+            fresh_cache: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -523,6 +539,11 @@ impl Client {
                 Err(ureq::Error::Transport(t)) => return Err(ScError::Network(format!("{}: {}", t.kind(), t.message().unwrap_or(""))).into()),
             }
         }
+    }
+
+    /// GET an api-v2 endpoint as JSON (the probe looks at what SoundCloud answers).
+    pub fn get(&self, path_or_url: &str, query: &[(&str, &str)]) -> Res<Value> {
+        self.api(path_or_url, query)
     }
 
     /// Tracks for a search phrase: the ones that can be played, originals first.
@@ -678,6 +699,120 @@ impl Client {
         Ok(Some((title.clone(), tracks)))
     }
 
+    /// «Новинки»: the newest tracks of the accounts a profile follows, newest first, the ones that can be played
+    /// (`FRESH_PER_ARTIST` of each of the last `FOLLOWINGS_MAX` followed, up to `FRESH_MAX`); the profile's name
+    /// comes first. SoundCloud shows whom an open profile follows to anyone. Not only recent ones: someone who
+    /// follows a few quiet accounts still gets their latest.
+    pub fn fresh(&self, profile: &str) -> Res<(String, Vec<Track>)> {
+        let (id, name) = self.profile_user(profile)?;
+        let v = match self.api(&format!("/users/{id}/followings"), &[("limit", "100")]) {
+            Ok(v) => v,
+            Err(e) if e.downcast_ref::<ScError>().is_some_and(|e| matches!(e, ScError::Http { status: 401 | 403 | 404, .. })) => {
+                return Err(ScError::Profile("подписки этого профиля закрыты".into()).into());
+            }
+            Err(e) => return Err(e),
+        };
+        let followed: Vec<(u64, String)> = v
+            .get("collection")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|u| Some((u.get("id")?.as_u64()?, u.get("username").and_then(Value::as_str).unwrap_or("").to_owned())))
+            .take(FOLLOWINGS_MAX)
+            .collect();
+        if followed.is_empty() {
+            return Err(ScError::Profile("профиль ни на кого не подписан".into()).into());
+        }
+        // Each account's newest tracks, a few accounts at a time.
+        let mut tracks: Vec<Track> = Vec::new();
+        let mut last_err = None;
+        for group in followed.chunks(8) {
+            let pages: Vec<Res<Vec<Track>>> = thread::scope(|scope| {
+                let jobs: Vec<_> = group
+                    .iter()
+                    .map(|(uid, _)| {
+                        scope.spawn(move || -> Res<Vec<Track>> {
+                            let v = self.api(&format!("/users/{uid}/tracks"), &[("limit", "10")])?;
+                            Ok(serde_json::from_value::<Collection<Track>>(v)?.collection)
+                        })
+                    })
+                    .collect();
+                jobs.into_iter().map(|j| j.join().unwrap_or_else(|_| Err("a followed account failed".into()))).collect()
+            });
+            for ((_, who), page) in group.iter().zip(pages) {
+                match page {
+                    Ok(list) => tracks.extend(list.into_iter().filter(|t| t.transcoding().is_some()).take(FRESH_PER_ARTIST)),
+                    Err(e) => {
+                        eprintln!("soundcloud: новинки {who}: {e}");
+                        last_err = Some(e);
+                    }
+                }
+            }
+        }
+        if let (true, Some(e)) = (tracks.is_empty(), last_err) {
+            return Err(e);
+        }
+        tracks.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        tracks.truncate(FRESH_MAX);
+        eprintln!(
+            "soundcloud: новинки подписок {name}: подписок {}, треков {}{}",
+            followed.len(),
+            tracks.len(),
+            tracks.first().and_then(|t| t.created_at.as_deref()).map(|d| format!(", новейший от {}", d.get(..10).unwrap_or(d))).unwrap_or_default()
+        );
+        if tracks.is_empty() {
+            return Err(ScError::Profile("у подписок профиля нет треков, которые можно включить".into()).into());
+        }
+        Ok((name, tracks))
+    }
+
+    /// The «новинки» of the profile in the plugin's settings (see `fresh`), kept for `LIKES_FRESH` like the likes.
+    pub fn my_fresh(&self) -> Res<(String, Vec<Track>)> {
+        let profile = self.profile.lock().unwrap().clone();
+        let link = profile_link(&profile).unwrap_or_default();
+        if let Some(c) = self.fresh_cache.lock().unwrap().as_ref().filter(|c| c.link == link && c.at.elapsed() < LIKES_FRESH) {
+            return Ok((c.name.clone(), c.tracks.clone()));
+        }
+        let (name, tracks) = self.fresh(&profile)?;
+        *self.fresh_cache.lock().unwrap() = Some(LikesCache { link, at: Instant::now(), name: name.clone(), tracks: tracks.clone() });
+        Ok((name, tracks))
+    }
+
+    /// The tracks of a genre or a mood by its SoundCloud tag («techno», «chill»): the most played of the first pages
+    /// that can be played, in a random order (a second «включи техно» is not the same list), originals first when
+    /// that is the setting.
+    pub fn tag_tracks(&self, tag: &str) -> Res<Vec<Track>> {
+        let pages: Vec<Res<Vec<Track>>> = thread::scope(|scope| {
+            let jobs: Vec<_> = (0..TAG_PAGES)
+                .map(|page| {
+                    scope.spawn(move || -> Res<Vec<Track>> {
+                        let offset = (page * SEARCH_PAGE).to_string();
+                        let query = [("q", "*"), ("filter.genre_or_tag", tag), ("limit", SEARCH_LIMIT), ("offset", offset.as_str())];
+                        let v = self.api("/search/tracks", &query)?;
+                        Ok(serde_json::from_value::<Collection<Track>>(v)?.collection)
+                    })
+                })
+                .collect();
+            jobs.into_iter().map(|j| j.join().unwrap_or_else(|_| Err("a tag page failed".into()))).collect()
+        });
+        let mut seen = HashSet::new();
+        let mut tracks: Vec<Track> = Vec::new();
+        let mut last_err = None;
+        for page in pages {
+            match page {
+                Ok(list) => tracks.extend(list.into_iter().filter(|t| t.transcoding().is_some() && seen.insert(t.id))),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        if let (true, Some(e)) = (tracks.is_empty(), last_err) {
+            return Err(e);
+        }
+        tracks.sort_by_key(|t| std::cmp::Reverse(t.playback_count.unwrap_or(0)));
+        tracks.truncate(TAG_TAKE);
+        crate::pick::shuffle(&mut tracks);
+        Ok(self.by_originals("", tracks))
+    }
+
     /// The likes of the profile in the plugin's settings (see `likes`), up to `LIKES_MAX`: the ones read less than
     /// `LIKES_FRESH` ago if there are, else read anew and kept.
     pub fn my_likes(&self) -> Res<(String, Vec<Track>)> {
@@ -699,6 +834,7 @@ impl Client {
         if profile_link(&current) != profile_link(&profile) {
             *self.likes_cache.lock().unwrap() = None;
             *self.playlists_cache.lock().unwrap() = None;
+            *self.fresh_cache.lock().unwrap() = None;
         }
         *current = profile;
     }
@@ -723,6 +859,11 @@ impl Client {
             }
             if let Err(e) = self.my_playlists() {
                 eprintln!("soundcloud: плейлисты заранее не получены: {e}");
+            }
+            let started = Instant::now();
+            match self.my_fresh() {
+                Ok((_, tracks)) => eprintln!("soundcloud: новинки подписок готовы заранее: {} за {} мс", tracks.len(), started.elapsed().as_millis()),
+                Err(e) => eprintln!("soundcloud: новинки подписок заранее не получены: {e}"),
             }
         }
     }
