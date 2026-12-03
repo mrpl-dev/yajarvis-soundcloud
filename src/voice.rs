@@ -101,6 +101,14 @@ fn words(phrase: &str) -> Vec<String> {
                 continue;
             }
         }
+        // «Что -нибудь», «что то»: the recognizer splits «что-нибудь» at its hyphen (heard on the speaker 03.12:
+        // «включи что -нибудь» of «…спокойное на саундклауд» was searched as a title).
+        if matches!(w, "нибудь" | "либо" | "то") && out.last().is_some_and(|p| INDEFINITE_STEMS.contains(&p.as_str())) {
+            let joined = format!("{}-{w}", out.pop().unwrap_or_default());
+            out.push(joined);
+            i += 1;
+            continue;
+        }
         let after_preposition = out.last().is_some_and(|p| PREPOSITIONS.contains(&p.as_str()));
         // «На sound», «на клауде»: the recognizer cut the name short, or heard only its half.
         let half = after_preposition
@@ -122,7 +130,8 @@ const STRONG_VERBS: &[&str] = &["включи", "включай", "постав�
 /// Words in front of the title that are not part of it (swearing and the single letters of a split word included).
 /// Inside a title they stay: «Песня про …», «… и …».
 const FILLER: &[&str] = &[
-    "пожалуйста", "мне", "ка", "музыку", "песню", "песни", "трек", "что-нибудь", "что-то", "какую-нибудь", "свою", "свои", "мою", "мои", "мой", "свой", "любую",
+    "пожалуйста", "мне", "ка", "музыку", "песню", "песни", "трек", "что-нибудь", "что-то", "что-либо", "какую-нибудь", "какое-нибудь", "какой-нибудь",
+    "какие-нибудь", "какую-то", "какое-то", "какой-то", "какие-то", "свою", "свои", "мою", "мои", "мой", "свой", "любую",
     "блядь", "бляд", "блин", "ну", "короче", "слушай", "эй", "ладно", "щас", "ща", "быстро", "и", "ь", "а",
 ];
 const PREPOSITIONS: &[&str] = &["на", "в", "из", "с", "со", "через", "по"];
@@ -154,6 +163,14 @@ const UNFINISHED: &[&str] = &[
 
 fn unfinished(query: &[&str]) -> bool {
     query.last().is_some_and(|w| UNFINISHED.contains(w))
+}
+
+/// The words that «-нибудь», «-то», «-либо» are split off of.
+const INDEFINITE_STEMS: &[&str] = &["что", "кто", "чего", "кого", "какую", "какой", "какое", "какая", "какие", "где", "куда", "когда", "как"];
+
+/// «Что-нибудь», «какую-то»: a phrase that ends on one of these goes on («…спокойное», «…грустную»).
+fn indefinite(word: &str) -> bool {
+    word.split_once('-').is_some_and(|(stem, end)| INDEFINITE_STEMS.contains(&stem) && matches!(end, "нибудь" | "то" | "либо"))
 }
 
 /// Words that answer «Что включить?» with «nothing».
@@ -432,6 +449,10 @@ fn with_service(words: &[String]) -> Option<Voice> {
     let first = words.iter().position(|w| !FILLER.contains(&w.as_str()) && !PREPOSITIONS.contains(&w.as_str()));
     let service_first = first.is_some_and(|i| words[i] == "soundcloud");
     if !verb && !service_first {
+        return None;
+    }
+    // «Саундклауд, включи что-нибудь…»: what kind of «something» is still being said.
+    if words.last().is_some_and(|w| indefinite(w)) {
         return None;
     }
     if query.is_empty() {
@@ -919,6 +940,20 @@ mod tests {
         // Not a request for the likes.
         assert_eq!(with_profile("что моё любимое"), None);
         assert_eq!(parse("включи моё любимое кино на саундклауд", false), play("мое любимое кино"));
+    }
+
+    #[test]
+    fn something_of_a_kind_is_said_to_the_end() {
+        // Heard on the speaker 03.12: «включи что -нибудь» of «включи что-нибудь спокойное на саундклауд», twice,
+        // while the music played; it was searched as a title and played «Когда-нибудь что-нибудь будет как я хочу».
+        for phrase in ["включи что -нибудь", "включи что нибудь", "включи что-нибудь", "включи какую то", "саундклауд включи что-нибудь", "поставь на саундклауд что -нибудь"] {
+            assert_eq!(parse(phrase, true), None, "{phrase}");
+        }
+        assert_eq!(parse("включи что -нибудь спокойное", true), play("спокойное"));
+        assert_eq!(parse("включи что -нибудь спокойное на саундклауд", false), play("спокойное"));
+        assert_eq!(parse("саундклауд включи какую-нибудь грустную музыку", false), play("грустную музыку"));
+        // The service's name at the end: the phrase is whole, «something» there is a request for anything.
+        assert_eq!(parse("включи что-нибудь на саундклауд", false), Some(Voice::PlayWhat));
     }
 
     #[test]
