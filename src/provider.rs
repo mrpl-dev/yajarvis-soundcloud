@@ -68,10 +68,12 @@ pub fn find(client: &Client, query: &str, kind: &str) -> Res<Found> {
                     tracks_latin.map(|j| j.join().unwrap_or_else(|_| Err("search panicked".into()))),
                 )
             });
-            // The artist named as said wins when they have enough to play.
-            if let Some(top) = artist_queue(query, artist) {
-                return Ok(Found { tracks: top, radio: Radio::AtEnd });
-            }
+            // The artist named as said wins when they have enough to play; a few of theirs go first.
+            let few = match artist_queue(query, artist) {
+                Artist::Queue(top) => return Ok(Found { tracks: top, radio: Radio::AtEnd }),
+                Artist::Few(top) => top,
+                Artist::Nothing => Vec::new(),
+            };
             // SoundCloud finds something for any words: only what has the words asked for is played.
             let said = pick::asked_for(query, tracks?);
             let latin_found = match tracks_latin {
@@ -84,16 +86,18 @@ pub fn find(client: &Client, query: &str, kind: &str) -> Res<Found> {
             };
             let (tracks, latin_won) = pick::cyrillic_or_latin(said, latin_found);
             if !latin_won {
-                return Ok(Found { tracks, radio: Radio::AfterFirst });
+                return Ok(Found { tracks: first(few, tracks), radio: Radio::AfterFirst });
             }
             // The Latin spelling is the one listened to: its artist, if any, then its tracks. Only then: «tbili» is
             // also an account of reuploads, while «тбили» finds Тбили himself.
             let how = latin.unwrap_or_default();
             eprintln!("soundcloud: «{query}» латиницей («{how}») слушают больше — беру эти треки");
-            if let Some(top) = artist_latin.and_then(|found| artist_queue(&how, found)) {
-                return Ok(Found { tracks: top, radio: Radio::AtEnd });
-            }
-            Ok(Found { tracks, radio: Radio::AfterFirst })
+            let few = match artist_latin.map(|found| artist_queue(&how, found)) {
+                Some(Artist::Queue(top)) => return Ok(Found { tracks: top, radio: Radio::AtEnd }),
+                Some(Artist::Few(top)) => top,
+                _ => Vec::new(),
+            };
+            Ok(Found { tracks: first(few, tracks), radio: Radio::AfterFirst })
         }
     }
 }
@@ -116,22 +120,41 @@ fn playlist_named(client: &Client, query: &str) -> Res<Vec<Track>> {
 }
 
 /// The artist's popular tracks when the lookup for `how` found an account with enough of them to play.
-fn artist_queue(how: &str, found: Res<Option<(String, Vec<Track>)>>) -> Option<Vec<Track>> {
+/// What the lookup of an artist gave.
+enum Artist {
+    /// Enough of their own tracks to play for a queue.
+    Queue(Vec<Track>),
+    /// Only a few play (a label's account: the rest is encrypted, LINKIN PARK has one): they go before the search.
+    Few(Vec<Track>),
+    Nothing,
+}
+
+fn artist_queue(how: &str, found: Res<Option<(String, Vec<Track>)>>) -> Artist {
     match found {
         Ok(Some((name, top))) if top.len() >= MIN_ARTIST_TRACKS => {
             eprintln!("soundcloud: «{how}» — исполнитель {name}, {} треков", top.len());
-            Some(top)
+            Artist::Queue(top)
         }
-        Ok(Some((name, top))) => {
-            eprintln!("soundcloud: «{how}» — у исполнителя {name} играется треков: {}, беру поиск", top.len());
-            None
+        Ok(Some((name, top))) if !top.is_empty() => {
+            eprintln!("soundcloud: «{how}» — у исполнителя {name} играется треков: {}, они первыми, дальше поиск", top.len());
+            Artist::Few(top)
         }
-        Ok(None) => None,
+        Ok(Some((name, _))) => {
+            eprintln!("soundcloud: «{how}» — у исполнителя {name} ничего не играется, беру поиск");
+            Artist::Nothing
+        }
+        Ok(None) => Artist::Nothing,
         Err(e) => {
             eprintln!("soundcloud: исполнитель «{how}»: {e}");
-            None
+            Artist::Nothing
         }
     }
+}
+
+/// `few` first, then `rest` without the tracks already there.
+fn first(few: Vec<Track>, rest: Vec<Track>) -> Vec<Track> {
+    let ids: std::collections::HashSet<u64> = few.iter().map(|t| t.id).collect();
+    few.into_iter().chain(rest.into_iter().filter(|t| !ids.contains(&t.id))).collect()
 }
 
 /// The core's `Track`.

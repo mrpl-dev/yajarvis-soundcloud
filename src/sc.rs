@@ -30,6 +30,12 @@ use crate::{
 const MIN_SCRAPE_GAP: Duration = Duration::from_secs(60);
 /// The first search: enough for a queue; the rest of the queue comes from the tracks like the first one.
 const SEARCH_LIMIT: &str = "20";
+/// The same, as a number: the offset of the next page.
+const SEARCH_PAGE: usize = 20;
+/// Fewer tracks than this that can be played on the first page: the next pages are read too.
+const MIN_PLAYABLE: usize = 5;
+/// How many more pages then.
+const MORE_PAGES: usize = 3;
 /// An artist's account is played only when it has at least this many tracks that can be played (the accounts of
 /// big labels often have none: their streams are encrypted).
 pub const MIN_ARTIST_TRACKS: usize = 3;
@@ -521,13 +527,33 @@ impl Client {
 
     /// Tracks for a search phrase: the ones that can be played, originals first.
     pub fn search_tracks(&self, q: &str) -> Res<Vec<Track>> {
-        let v = self.api("/search/tracks", &[("q", q), ("limit", SEARCH_LIMIT), ("offset", "0")])?;
-        let c: Collection<Track> = serde_json::from_value(v)?;
-        let (ok, skipped): (Vec<Track>, Vec<Track>) = c.collection.into_iter().partition(|t| t.transcoding().is_some());
-        for t in skipped.iter().take(5) {
+        let (mut ok, skipped) = self.search_page(q, 0)?;
+        for t in skipped.iter().take(3) {
             eprintln!("search: skipped {}: {}", t.name(), t.why_not_playable());
         }
+        // A label's own tracks are encrypted and fill the first page («linkin park»: none of 20 plays, the
+        // reuploads come after): a few more pages at once.
+        if ok.len() < MIN_PLAYABLE {
+            let first = ok.len();
+            let pages: Vec<Res<(Vec<Track>, Vec<Track>)>> = thread::scope(|scope| {
+                let jobs: Vec<_> = (1..=MORE_PAGES).map(|page| scope.spawn(move || self.search_page(q, page * SEARCH_PAGE))).collect();
+                jobs.into_iter().map(|j| j.join().unwrap_or_else(|_| Err("a search page failed".into()))).collect()
+            });
+            let mut seen: HashSet<u64> = ok.iter().map(|t| t.id).collect();
+            for page in pages.into_iter().flatten() {
+                ok.extend(page.0.into_iter().filter(|t| seen.insert(t.id)));
+            }
+            eprintln!("search: «{q}»: на первой странице играются {first}, на следующих ещё {}", ok.len() - first);
+        }
         Ok(self.by_originals(q, ok))
+    }
+
+    /// One page of a track search: the tracks that can be played and the ones that cannot.
+    fn search_page(&self, q: &str, offset: usize) -> Res<(Vec<Track>, Vec<Track>)> {
+        let offset = offset.to_string();
+        let v = self.api("/search/tracks", &[("q", q), ("limit", SEARCH_LIMIT), ("offset", offset.as_str())])?;
+        let c: Collection<Track> = serde_json::from_value(v)?;
+        Ok(c.collection.into_iter().partition(|t| t.transcoding().is_some()))
     }
 
     /// The «оригиналы первыми» setting applied to `tracks` found for `q` (a related list has no query: "").
