@@ -4,6 +4,7 @@
 //!   probe search <phrase>                  playable tracks for the phrase, originals first
 //!   probe likes <profile link or name>     the liked tracks of an open profile
 //!   probe fresh <profile link or name>     the newest tracks of the accounts it follows («новинки»)
+//!   probe tag <genre or mood>              what «включи техно», «что-нибудь спокойное» play: the tracks of the tag
 //!   probe playlists <profile> [name]       its open playlists, and the one a name picks
 //!   probe related <phrase>                 the first hit of the search and the tracks SoundCloud calls related to it
 //!   probe resolve <link>                   a track / playlist / user link
@@ -42,6 +43,7 @@ fn main() {
         Some("related") if args.len() > 1 => related(&Client::new(cache, &proxy), &args[1..].join(" ")),
         Some("likes") if args.len() > 1 => likes(&Client::new(cache, &proxy), &args[1]),
         Some("fresh") if args.len() > 1 => fresh(&Client::new(cache, &proxy), &args[1]),
+        Some("tag") if args.len() > 1 => tag(&Client::new(cache, &proxy), &args[1..].join(" ")),
         Some("playlists") if args.len() > 1 => playlists(&Client::new(cache, &proxy), &args[1], &args[2..].join(" ")),
         Some("stream") if args.len() > 1 => stream(&Client::new(cache, &proxy), &args[1..]),
         Some("play") if args.len() > 1 => play(&Client::new(cache, &proxy), &args[1..]),
@@ -111,6 +113,16 @@ fn fresh(client: &Client, profile: &str) -> soundcloud_plugin::Res<()> {
         println!("  {}  {}", t.created_at.as_deref().unwrap_or("?"), t.name());
     }
     println!("{} track(s)", tracks.len());
+    Ok(())
+}
+
+/// What a genre or a mood would play: the tracks of its SoundCloud tag that fit it, in the order they would go.
+fn tag(client: &Client, phrase: &str) -> soundcloud_plugin::Res<()> {
+    let tag = soundcloud_plugin::pick::genre(phrase).ok_or("not a genre or a mood the plugin knows")?;
+    let started = Instant::now();
+    let tracks = client.tag_tracks(tag)?;
+    println!("tag {tag:?}: {} ms", started.elapsed().as_millis());
+    show(&tracks, 40);
     Ok(())
 }
 

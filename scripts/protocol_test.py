@@ -463,6 +463,7 @@ def main():
     check("сохранённая очередь:" in log2 and "продолжаю сохранённую очередь" in log2, "the new run read the kept queue and went on with it")
     check("новинки подписок Skrillex: подписок" in log2, "«новинки» read the accounts the profile follows")
     check("жанр или настроение «chill»" in log2 and "жанр или настроение «techno»" in log2, "«спокойное» and «техно» are played by their tags")
+    check("тег «chill»: из " in log2, "the tracks of «chill» that do not fit the mood are left out")
     print(f"\n{'ALL OK' if not check.failed else str(check.failed) + ' FAILED'}; the plugin's logs: protocol-test.log, protocol-test-2.log")
     sys.exit(1 if check.failed else 0)
 

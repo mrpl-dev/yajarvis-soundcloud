@@ -107,9 +107,11 @@ const FOLLOWINGS_MAX: usize = 100;
 /// The newest tracks taken of each of them, and the most of all of them together.
 const FRESH_PER_ARTIST: usize = 5;
 pub const FRESH_MAX: usize = 100;
-/// The tracks of a genre or a mood: this many pages of 20 are read at once, the most played of them are played.
-const TAG_PAGES: usize = 3;
+/// The tracks of a genre or a mood: this many pages of 20 are read at once, the most played of those that fit are
+/// played, at most this many of one author.
+const TAG_PAGES: usize = 5;
 const TAG_TAKE: usize = 40;
+const TAG_PER_AUTHOR: usize = 3;
 
 /// The likes last read: whose (the profile's link), when, the profile's name and the tracks.
 struct LikesCache {
@@ -202,6 +204,12 @@ pub struct Track {
     /// When it was uploaded, «2025-04-28T14:50:11Z»: «новинки» go newest first.
     #[serde(default)]
     pub created_at: Option<String>,
+    /// The genre its author gave it, any words: «Ambient», «Hip-hop & Rap», «slowed».
+    #[serde(default)]
+    pub genre: Option<String>,
+    /// Its tags, space-separated, a tag of several words in quotes: «chill "lo fi" study».
+    #[serde(default)]
+    pub tag_list: Option<String>,
 }
 
 impl Track {
@@ -219,6 +227,8 @@ impl Track {
             artwork_url: None,
             playback_count: None,
             created_at: None,
+            genre: None,
+            tag_list: None,
         }
     }
 
@@ -227,6 +237,15 @@ impl Track {
         match &self.user {
             Some(u) if !u.username.is_empty() => format!("{} — {}", u.username, self.title),
             _ => self.title.clone(),
+        }
+    }
+
+    /// "Author — Title" and the genre: what tells a slowed version when its title does not («alone again», genre
+    /// «slowed»).
+    fn name_and_genre(&self) -> String {
+        match self.genre.as_deref() {
+            Some(g) if !g.is_empty() => format!("{} [{g}]", self.name()),
+            _ => self.name(),
         }
     }
 
@@ -332,12 +351,35 @@ struct Collection<T> {
     collection: Vec<T>,
 }
 
+/// The text with styled letters written plainly: the bold, italic, script, fraktur, double-struck and monospace
+/// letters and digits of Unicode («𝙨𝙡𝙤𝙬𝙚𝙙», «𝕾𝖐𝖎𝖊𝖘») and the full-width ones («＂Ｎｏ＂»), which titles on SoundCloud
+/// use for looks.
+pub fn plain_letters(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            let code = c as u32;
+            let plain = match code {
+                // 13 alphabets of 52 letters, A to Z and a to z each.
+                0x1D400..=0x1D6A3 => {
+                    let i = (code - 0x1D400) % 52;
+                    if i < 26 { 'A' as u32 + i } else { 'a' as u32 + i - 26 }
+                }
+                // 5 sets of 10 digits.
+                0x1D7CE..=0x1D7FF => '0' as u32 + (code - 0x1D7CE) % 10,
+                0xFF01..=0xFF5E => code - 0xFEE0,
+                _ => code,
+            };
+            char::from_u32(plain).unwrap_or(c)
+        })
+        .collect()
+}
+
 /// What a title says the track is: 2 — a remade sound of someone's track (slowed, reverb, sped up, nightcore,
 /// 8D, bass boosted); 1 — another take on it (remix, cover, edit, live, instrumental); 0 — nothing of the kind,
 /// the original as far as a title can tell.
 pub fn variant(title: &str) -> u8 {
     // Whole words: «Olive» is not «live», «Реверберация» is not «реверб».
-    let t = title.to_lowercase().replace('ё', "е");
+    let t = plain_letters(title).to_lowercase().replace('ё', "е");
     let words: Vec<&str> = t.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
     let line = format!(" {} ", words.join(" "));
     let word = |list: &[&str]| words.iter().any(|w| list.contains(w));
@@ -582,7 +624,7 @@ impl Client {
         if !self.originals.load(Ordering::Acquire) {
             return tracks;
         }
-        let named: Vec<(String, Track)> = tracks.into_iter().map(|t| (t.name(), t)).collect();
+        let named: Vec<(String, Track)> = tracks.into_iter().map(|t| (t.name_and_genre(), t)).collect();
         let order = originals_first(q, &named.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>());
         let mut slots: Vec<Option<Track>> = named.into_iter().map(|(_, t)| Some(t)).collect();
         order.into_iter().filter_map(|i| slots[i].take()).collect()
@@ -779,8 +821,8 @@ impl Client {
     }
 
     /// The tracks of a genre or a mood by its SoundCloud tag («techno», «chill»): the most played of the first pages
-    /// that can be played, in a random order (a second «включи техно» is not the same list), originals first when
-    /// that is the setting.
+    /// that can be played and fit it (`pick::unfit`), a few of an author at most, in a random order (a second
+    /// «включи техно» is not the same list), originals first when that is the setting.
     pub fn tag_tracks(&self, tag: &str) -> Res<Vec<Track>> {
         let pages: Vec<Res<Vec<Track>>> = thread::scope(|scope| {
             let jobs: Vec<_> = (0..TAG_PAGES)
@@ -807,7 +849,36 @@ impl Client {
         if let (true, Some(e)) = (tracks.is_empty(), last_err) {
             return Err(e);
         }
+        let found = tracks.len();
+        let mut unfit: Vec<(&str, usize)> = Vec::new();
+        tracks.retain(|t| match crate::pick::unfit(tag, t) {
+            Some(why) => {
+                match unfit.iter_mut().find(|(w, _)| *w == why) {
+                    Some((_, n)) => *n += 1,
+                    None => unfit.push((why, 1)),
+                }
+                false
+            }
+            None => true,
+        });
+        if !unfit.is_empty() {
+            unfit.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+            let why: Vec<String> = unfit.iter().map(|(w, n)| format!("{w} {n}")).collect();
+            eprintln!("soundcloud: тег «{tag}»: из {found} не подходят {}: {}", found - tracks.len(), why.join(", "));
+        }
+        let (tracks, other_genre) = crate::pick::of_its_genre(tag, tracks);
+        if other_genre > 0 {
+            eprintln!("soundcloud: тег «{tag}»: другого жанра {other_genre}, своего {}", tracks.len());
+        }
+        // The remade versions go before the most played are counted, so that they do not take the places.
+        let mut tracks = self.by_originals("", tracks);
         tracks.sort_by_key(|t| std::cmp::Reverse(t.playback_count.unwrap_or(0)));
+        let mut per_author: HashMap<String, usize> = HashMap::new();
+        tracks.retain(|t| {
+            let n = per_author.entry(t.user.as_ref().map(|u| u.username.clone()).unwrap_or_default()).or_default();
+            *n += 1;
+            *n <= TAG_PER_AUTHOR
+        });
         tracks.truncate(TAG_TAKE);
         crate::pick::shuffle(&mut tracks);
         Ok(self.by_originals("", tracks))
@@ -1478,6 +1549,20 @@ mod tests {
         assert_eq!(originals_first("x", &["x slowed", "x (reverb)"]), [0, 1]);
         assert_eq!((variant("Реверберация души"), variant("Ремикс на хит"), variant("Olive — You're Not Alone")), (0, 1, 0), "whole words only");
         assert_eq!((variant("track (Slowed+Reverb)"), variant("песня (замедленная версия)"), variant("song [8D AUDIO]"), variant("Alive (Live)")), (2, 2, 2, 1));
+    }
+
+    #[test]
+    fn a_slowed_version_in_styled_letters_or_by_its_genre() {
+        // Both were in the «спокойное» of 03.12.
+        assert_eq!(variant("𝙘𝙤𝙥𝙚𝙮𝙡𝙞𝙣𝙣 氷 — 𝙡𝙞𝙡 𝙥𝙚𝙚𝙥 - 𝙣𝙪𝙩𝙨 (𝙨𝙡𝙤𝙬𝙚𝙙)"), 2);
+        let mut t = Track::from_id(1);
+        t.title = "alone again".into();
+        t.user = Some(User { username: "starlight".into(), avatar_url: None });
+        assert_eq!(variant(&t.name_and_genre()), 0);
+        t.genre = Some("slowed".into());
+        assert_eq!(variant(&t.name_and_genre()), 2);
+        assert_eq!(plain_letters("𝕾𝖐𝖎𝖊𝖘 𝐑𝐀𝐙𝐙𝐎𝐑 ＂Ｎｏ＂ 𝟐𝟎𝟐𝟓"), "Skies RAZZOR \"No\" 2025");
+        assert_eq!(plain_letters("Реверб ё ✨"), "Реверб ё ✨");
     }
 
     #[test]
