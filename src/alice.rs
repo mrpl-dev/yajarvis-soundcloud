@@ -147,6 +147,9 @@ pub trait Speaker {
     fn control(&self, voice: &Voice) -> bool;
     /// Puts Alice's own music back on pause.
     fn pause_alice(&self);
+    /// For a few seconds a pause from the core is left undone: the plugin's music was just moved at Alice's request,
+    /// and her player will start her own music too, which the core (0.10.29) takes for her music being asked for.
+    fn hold_core_pause(&self);
 }
 
 /// Alice's turns and whose music was played last, as her logs tell them.
@@ -233,7 +236,15 @@ impl Watch {
                 // Her music was the last one: the button resumes hers.
                 Some(false) | None => {}
             },
-            Event::AliceMusic if s.core_follows() => {}
+            // The core follows the plugin's music and handles Alice's music starting, except when it was started by
+            // the plugin's own «продолжи» at her request: the core would pause ours (YaJarvis 0.10.29), and hers
+            // is put back on pause here as before (the core's pause is held, see `hold_core_pause`).
+            Event::AliceMusic if s.core_follows() => {
+                if s.ours().is_some() && self.acted_at.is_some_and(|at| now.duration_since(at) < CAUSED) {
+                    s.pause_alice();
+                    eprintln!("soundcloud: Алиса продолжила свою музыку вслед за нашей — ставлю её на паузу");
+                }
+            }
             Event::AliceMusic => {
                 let ours = s.ours();
                 let caused = self.acted_at.is_some_and(|at| now.duration_since(at) < CAUSED);
@@ -275,6 +286,7 @@ impl Watch {
         eprintln!("soundcloud: {who}: {voice:?} → {}", if done { "сделано" } else { "нечего делать" });
         if moves {
             self.acted_at = Some(now);
+            s.hold_core_pause();
         }
         self.last_act = Some((voice, now));
     }
@@ -305,6 +317,10 @@ impl Speaker for Station {
             Voice::Previous => self.0.skip(-1),
             _ => false,
         }
+    }
+
+    fn hold_core_pause(&self) {
+        self.0.hold_core_pause(CAUSED + Duration::from_secs(1));
     }
 
     fn pause_alice(&self) {
@@ -537,6 +553,9 @@ mod tests {
         fn pause_alice(&self) {
             self.done.borrow_mut().push("pause Alice".into());
         }
+        fn hold_core_pause(&self) {
+            self.done.borrow_mut().push("hold".into());
+        }
     }
 
     fn playing() -> Fake {
@@ -595,7 +614,7 @@ mod tests {
         w.on(Event::Heard("Продолжи".into()), t + Duration::from_secs(21), &s);
         w.on(Event::AliceMusic, t + Duration::from_secs(22), &s);
         w.on(Event::Idle, t + Duration::from_secs(22), &s);
-        assert_eq!(done(&s), ["down", "Resume", "pause Alice", "up"]);
+        assert_eq!(done(&s), ["down", "Resume", "hold", "pause Alice", "up"]);
         assert_eq!(s.ours(), Some(true));
     }
 
@@ -659,7 +678,7 @@ mod tests {
         // «Алиса, продолжи», taken over by Jarvis's text: ours plays, hers is put back on pause.
         let later = t + Duration::from_secs(4);
         feed(&mut w, &s, later, &[CALLED_3, ADDED_TEXT, JARVIS_TEXT, FRAME_CONTINUE, TEXT_DONE, TRACK_START, IDLE_3]);
-        assert_eq!(done(&s), ["down", "Resume", "pause Alice", "up"]);
+        assert_eq!(done(&s), ["down", "Resume", "hold", "pause Alice", "up"]);
         assert_eq!(s.ours(), Some(true));
     }
 
@@ -670,7 +689,7 @@ mod tests {
         w.on(Event::Button, t, &s);
         done(&s);
         feed(&mut w, &s, t + Duration::from_secs(30), &[JARVIS_TEXT, FRAME_CONTINUE, TRACK_START]);
-        assert_eq!(done(&s), ["Resume", "pause Alice"]);
+        assert_eq!(done(&s), ["Resume", "hold", "pause Alice"]);
     }
 
     #[test]
@@ -712,7 +731,7 @@ mod tests {
         w.on(Event::Called, t, &s);
         w.on(Event::Heard("дальше".into()), t + Duration::from_secs(1), &s);
         feed(&mut w, &s, t + Duration::from_secs(2), &[JARVIS_TEXT, "[x] [fast_command_classifier.cpp:97] Parsed frames=[personal_assistant.scenarios.player.next_track]"]);
-        assert_eq!(done(&s), ["down", "Next"]);
+        assert_eq!(done(&s), ["down", "Next", "hold"]);
     }
 
     #[test]
@@ -735,8 +754,25 @@ mod tests {
         feed(&mut w, &s, t, &[CALLED, STOP, IDLE]);
         assert_eq!(s.ours(), Some(false), "paused, not stopped");
         feed(&mut w, &s, t + Duration::from_secs(4), &[CALLED, CONTINUE, HER_TRACK, IDLE]);
-        assert_eq!(done(&s), ["down", "Pause", "up", "down", "Resume", "pause Alice", "up"]);
+        assert_eq!(done(&s), ["down", "Pause", "up", "down", "Resume", "hold", "pause Alice", "up"]);
         assert_eq!(s.ours(), Some(true));
+    }
+
+    #[test]
+    fn continue_to_alice_when_the_core_follows_ours() {
+        // YaJarvis 0.10.29, 03.12: «Алиса, продолжи» resumed ours and her player resumed her track; the core took that
+        // for her music being asked for and paused ours. The core's pause is held, hers is paused here.
+        let (mut w, t) = (Watch::default(), Instant::now());
+        let s = Fake { follows: true, ..playing() };
+        *s.ours.borrow_mut() = Some(false);
+        w.on(Event::Called, t, &s);
+        w.on(Event::Heard("Продолжи".into()), t + Duration::from_secs(1), &s);
+        w.on(Event::AliceMusic, t + Duration::from_secs(2), &s);
+        w.on(Event::Idle, t + Duration::from_secs(2), &s);
+        assert_eq!(done(&s), ["down", "Resume", "hold", "pause Alice", "up"]);
+        // Her music started on its own («Алиса, включи музыку»): the core's business.
+        w.on(Event::AliceMusic, t + Duration::from_secs(30), &s);
+        assert!(done(&s).is_empty());
     }
 
     #[test]

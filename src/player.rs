@@ -128,7 +128,16 @@ pub struct Player {
     /// What the plugin's own quick phrase started last, and when: the core's request for the same music a moment
     /// later (the model hears the phrase too) takes this session over instead of starting the track again.
     quick: Mutex<Option<(String, Instant)>>,
+    /// The core's last «pause» / «resume» and when: the opposite one right after it is the same button press twice
+    /// (YaJarvis 0.10.29 handles the button both from its key reader and from Alice's log).
+    core_toggle: Mutex<Option<(&'static str, Instant)>>,
+    /// Until then a «pause» from the core is not done: Alice's player started her music because of the plugin's own
+    /// «продолжи», and the core takes that for her music being asked for.
+    core_pause_hold: Mutex<Option<Instant>>,
 }
+
+/// The second of a «pause» and a «resume» from the core closer than this is one button press handled twice.
+const TOGGLE_ECHO: Duration = Duration::from_millis(1200);
 
 /// A query as it is compared: lowercase letters and digits only.
 fn plain(query: &str) -> String {
@@ -162,6 +171,8 @@ impl Player {
             alice_until: Mutex::new(None),
             core_poll: Mutex::new(None),
             quick: Mutex::new(None),
+            core_toggle: Mutex::new(None),
+            core_pause_hold: Mutex::new(None),
         });
         // Lets the music go back up when an end of conversation was missed.
         let watch = Arc::downgrade(&player);
@@ -418,6 +429,25 @@ impl Player {
 
     /// The core asked for the state just now: it follows this music (it polls about once a second while it does),
     /// so the pause button and Alice's mutual pause are its business.
+    /// The core asks for `op` («pause» or «resume»): whether it is the echo of the opposite one a moment ago (one
+    /// press of the button handled twice by the core), to be left undone.
+    pub fn core_toggle_is_echo(&self, op: &'static str) -> bool {
+        let mut last = self.core_toggle.lock().unwrap();
+        let echo = last.is_some_and(|(prev, at)| prev != op && at.elapsed() < TOGGLE_ECHO);
+        *last = if echo { None } else { Some((op, Instant::now())) };
+        echo
+    }
+
+    /// For `for_` from now a «pause» from the core is not done (see `core_pause_hold`).
+    pub fn hold_core_pause(&self, for_: Duration) {
+        *self.core_pause_hold.lock().unwrap() = Some(Instant::now() + for_);
+    }
+
+    /// A «pause» from the core now is to be left undone.
+    pub fn core_pause_held(&self) -> bool {
+        self.core_pause_hold.lock().unwrap().is_some_and(|until| Instant::now() < until)
+    }
+
     pub fn note_core_poll(&self) {
         *self.core_poll.lock().unwrap() = Some(Instant::now());
     }
@@ -661,6 +691,26 @@ fn run_queue(client: &Client, make_sink: &MakeSink, notify: &Notify, session: &A
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_button_press_from_the_core_twice() {
+        let p = player();
+        // YaJarvis 0.10.29: a pause and a resume at once for one press; the second is its echo.
+        assert!(!p.core_toggle_is_echo("pause"));
+        assert!(p.core_toggle_is_echo("resume"));
+        // The next press, a moment later: a resume and its echo.
+        thread::sleep(TOGGLE_ECHO + Duration::from_millis(50));
+        assert!(!p.core_toggle_is_echo("resume"));
+        assert!(p.core_toggle_is_echo("pause"));
+        // The same twice is no echo («пауза» said twice).
+        assert!(!p.core_toggle_is_echo("pause"));
+        assert!(!p.core_toggle_is_echo("pause"));
+        // A pause held for a moment.
+        p.hold_core_pause(Duration::from_millis(200));
+        assert!(p.core_pause_held());
+        thread::sleep(Duration::from_millis(250));
+        assert!(!p.core_pause_held());
+    }
 
     fn player() -> Arc<Player> {
         let make_sink: MakeSink = Arc::new(|_, _, _| Err(io::Error::other("no sink in tests")));
