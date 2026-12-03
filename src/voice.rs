@@ -965,6 +965,9 @@ mod tests {
             assert_eq!(parse(phrase, true), None, "{phrase}");
         }
         assert_eq!(parse("включи русский рэп", true), play("русский рэп"));
+        // The second try of 03.12: «рэп» was split, «включи русский рэ» came first.
+        assert_eq!(parse("включи русский рэ", true), None);
+        assert_eq!(parse("включи русский рэ п", true), play("русский рэ п"));
         assert_eq!(parse("включи русский рок", true), play("русский рок"));
         assert_eq!(parse("включи дип хаус", true), play("дип хаус"));
         // Not the start of a genre: a title.

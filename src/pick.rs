@@ -390,7 +390,12 @@ const GENRE_FILLER: &[&str] = &[
 /// сна». `None` for anything else: a title, an artist, a genre with more words to it («техно 90-х»).
 pub fn genre(query: &str) -> Option<&'static str> {
     let said = genre_words(query);
-    GENRES.iter().find(|(names, _)| names.contains(&said.as_str())).map(|(_, tag)| *tag)
+    // The recognizer splits a word now and then: «русский рэ п» (heard on the speaker 03.12), «перемеш ай».
+    let joined = said.replace(' ', "");
+    GENRES
+        .iter()
+        .find(|(names, _)| names.iter().any(|name| *name == said || (!joined.is_empty() && name.replace(' ', "") == joined)))
+        .map(|(_, tag)| *tag)
 }
 
 /// The words of a request as `GENRES` names them: lowercase, «ё» as «е», no hyphens, no `GENRE_FILLER`.
@@ -400,14 +405,18 @@ fn genre_words(query: &str) -> String {
     words.join(" ")
 }
 
-/// Whether the request is the start of a genre's name of more words and nothing else: «русский» of «русский рэп»,
-/// «дип» of «дип хаус». Such a phrase is still being said: on 03.12 «включи русский» reached the plugin before
-/// «рэп» and played «Русский размер».
+/// Whether the request is the start of a genre's name and nothing else: «русский» of «русский рэп», «дип» of «дип
+/// хаус», a word cut short too: «русский рэ». Such a phrase is still being said: on 03.12 «включи русский» and then
+/// «включи русский рэ» reached the plugin before «рэп» and played a search.
 pub fn genre_begun(query: &str) -> bool {
     let said = genre_words(query);
+    let joined = said.replace(' ', "");
     !said.is_empty()
         && genre(query).is_none()
-        && GENRES.iter().flat_map(|(names, _)| names.iter()).any(|name| name.strip_prefix(said.as_str()).is_some_and(|rest| rest.starts_with(' ')))
+        && GENRES.iter().flat_map(|(names, _)| names.iter()).any(|name| {
+            name.strip_prefix(said.as_str()).is_some_and(|rest| rest.starts_with(' '))
+                || (joined.chars().count() >= 2 && name.replace(' ', "").starts_with(joined.as_str()))
+        })
 }
 
 // A tag on SoundCloud is whatever an uploader added, and the most played tracks of a mood are mostly hits with every
@@ -558,13 +567,17 @@ mod tests {
             assert_eq!(genre(said), None, "{said}");
         }
         assert_eq!(genre("русский рок"), Some("russian rock"));
-        // The start of a genre's name: still being said.
-        for said in ["русский", "русский хип", "дип", "драм н", "хип"] {
+        // The start of a genre's name: still being said. A word cut short too (on the speaker 03.12: «включи русский
+        // рэ», then «включи русский рэ п»).
+        for said in ["русский", "русский хип", "дип", "драм н", "хип", "русский рэ", "русский р", "техн"] {
             assert!(genre_begun(said), "{said}");
         }
-        for said in ["русский рэп", "русский размер", "техно", "deep purple", "тбили", "музыку", ""] {
+        for said in ["русский рэп", "русский рэ п", "русский размер", "техно", "deep purple", "тбили", "музыку", "т", ""] {
             assert!(!genre_begun(said), "{said}");
         }
+        // A word the recognizer split is joined back.
+        assert_eq!((genre("русский рэ п"), genre("хип хо п"), genre("тех но")), (Some("russian rap"), Some("hip-hop"), Some("techno")));
+        assert_eq!(genre("русский размер"), None);
     }
 
     fn track(author: &str, title: &str) -> Track {
