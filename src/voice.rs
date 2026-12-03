@@ -456,8 +456,11 @@ fn with_service(words: &[String]) -> Option<Voice> {
     if words.last().is_some_and(|w| indefinite(w)) {
         return None;
     }
+    // The service's name alone is the start of a command («саундклауд, дальше»): ChatGPT sends its pieces about
+    // every 200 ms, and taking «саунд клауд» at once closes the conversation before «дальше» arrives. Only with a
+    // verb («включи саундклауд») nothing else is to come.
     if query.is_empty() {
-        return Some(Voice::PlayWhat);
+        return verb.then_some(Voice::PlayWhat);
     }
     if query == ["тест"] {
         return Some(Voice::SelfTest);
@@ -681,7 +684,19 @@ mod tests {
     fn no_title_asks_what() {
         assert_eq!(parse("включи саундклауд", false), Some(Voice::PlayWhat));
         assert_eq!(parse("включи на саунд клауд", false), Some(Voice::PlayWhat));
-        assert_eq!(parse("саундклауд", false), Some(Voice::PlayWhat));
+    }
+
+    #[test]
+    fn the_services_name_alone_waits_for_the_command() {
+        // Heard on the speaker 03.12 (raw pieces of ChatGPT: «Саунд», «клауд» 200 ms apart): «Джарвис, саундклауд,
+        // дальше» three times ended as «саунд клауд» → «Продолжаю.», and «дальше» never came.
+        for phrase in ["саундклауд", "саунд клауд", "soundcloud,", "саундкла уд", "ну саундклауд"] {
+            assert_eq!(parse(phrase, true), None, "{phrase}");
+            assert_eq!(parse(phrase, false), None, "{phrase}");
+        }
+        assert_eq!(parse("саунд клауд дальше", true), Some(Voice::Next));
+        assert_eq!(parse("саундкла уд продолжи", false), Some(Voice::Resume));
+        assert_eq!(parse("саундклауд тбили", false), play("тбили"));
     }
 
     #[test]
