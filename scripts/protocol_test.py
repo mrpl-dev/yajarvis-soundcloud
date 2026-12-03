@@ -163,14 +163,17 @@ def main():
     check(s1 == s2, f"the position stands still while paused ({s1} / {s2})")
     reply, _ = p.music("resume")
     check(reply["result"]["value"] is True and reply["result"]["state"]["playing"] is True, "resume")
-    # YaJarvis 0.10.29 sends one press of the button twice: a pause and a resume at once. The second is left undone.
+    # YaJarvis 0.10.29 sends one press of the button twice (a pause and a resume at once): the press is the plugin's,
+    # seen once in Alice's log; the core's toggles around it are left undone.
     time.sleep(1.5)
-    p.music("pause")
+    p.alice("[1597:1626] [2026-12-03 13:11:52.341] [info] [buttons_actions.cpp:298] Toggle play/pause")
+    first, _ = p.music("pause")
+    second, _ = p.music("resume")
+    check(first["result"]["value"] is False and second["result"]["value"] is False, "the core's pause and resume for one press are left undone")
+    check(eventually(lambda: p.music("state")[0]["result"]["state"]["paused"] is True, secs=5), "the press itself pauses the music, once")
+    time.sleep(2.5)
     reply, _ = p.music("resume")
-    check(reply["result"]["value"] is False and reply["result"]["state"]["paused"] is True, "a pause and a resume at once from the core: one button press, the music stays paused")
-    time.sleep(1.5)
-    reply, _ = p.music("resume")
-    check(reply["result"]["state"]["playing"] is True, "a resume a moment later is a new press")
+    check(reply["result"]["state"]["playing"] is True, "a resume from the core with no press near (said, or from the panel) is done")
 
     reply, _ = p.call("volume", {"v": 0.18})
     check(reply.get("result", "x") is None, "volume 0.18 (the core's ducking) is accepted")

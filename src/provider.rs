@@ -326,21 +326,19 @@ pub fn handle(player: &Arc<Player>, op: &str, args: &Value) -> Result<Value, Str
             player.start(like, &ticket, Radio::AtEnd).ok_or("отменено: пришёл другой запрос")?;
             Ok(json!({"value": format!("Включаю похожее: {}.", first.name()), "state": remote(player)}))
         }
-        // YaJarvis 0.10.29: one press of the button comes twice (a pause and a resume at once); and Alice's own music,
-        // started by her player when the plugin's music was resumed at her «продолжи», makes the core pause ours.
+        // YaJarvis 0.10.29: one press of the button comes twice (a pause and a resume at once) and Alice's track
+        // started by the same press confuses the core; and Alice's own music, started by her player when the
+        // plugin's music was resumed at her «продолжи», makes the core pause ours.
         "pause" if player.core_pause_held() => {
             eprintln!("soundcloud: пауза от ядра не выполнена: музыку Алисы включило наше «продолжи», её музыка встаёт на паузу");
             done(player, false)
         }
-        "pause" if player.core_toggle_is_echo("pause") => {
-            eprintln!("soundcloud: кнопка: второе срабатывание того же нажатия от ядра пропущено");
+        // The pause button is the plugin's: it sees each press in Alice's log once and toggles the music itself.
+        "pause" | "resume" if player.button_near() => {
+            eprintln!("soundcloud: кнопка: {op} от ядра не выполнен — нажатие обрабатывает плагин");
             done(player, false)
         }
         "pause" => done(player, player.pause()),
-        "resume" if player.core_toggle_is_echo("resume") => {
-            eprintln!("soundcloud: кнопка: второе срабатывание того же нажатия от ядра пропущено");
-            done(player, false)
-        }
         "resume" => done(player, player.resume()),
         "stop" => done(player, player.stop()),
         "next" => done(player, player.skip(1)),

@@ -128,16 +128,20 @@ pub struct Player {
     /// What the plugin's own quick phrase started last, and when: the core's request for the same music a moment
     /// later (the model hears the phrase too) takes this session over instead of starting the track again.
     quick: Mutex<Option<(String, Instant)>>,
-    /// The core's last «pause» / «resume» and when: the opposite one right after it is the same button press twice
-    /// (YaJarvis 0.10.29 handles the button both from its key reader and from Alice's log).
-    core_toggle: Mutex<Option<(&'static str, Instant)>>,
+    /// When the pause button was last pressed (its line in Alice's log): the plugin toggles its music itself, and the
+    /// core's «pause» / «resume» around a press are left undone (YaJarvis 0.10.29 sends one press twice, and with
+    /// Alice's track started by the same press it loses track of whose music plays).
+    button_at: Mutex<Option<Instant>>,
     /// Until then a «pause» from the core is not done: Alice's player started her music because of the plugin's own
     /// «продолжи», and the core takes that for her music being asked for.
     core_pause_hold: Mutex<Option<Instant>>,
 }
 
-/// The second of a «pause» and a «resume» from the core closer than this is one button press handled twice.
-const TOGGLE_ECHO: Duration = Duration::from_millis(1200);
+/// A «pause» / «resume» from the core this close to a press of the button is the core's handling of that press.
+const BUTTON_WINDOW: Duration = Duration::from_secs(2);
+/// The core's key reader is quicker than Alice's log: a «pause» / «resume» from the core waits this long for the
+/// press to show in the log.
+const BUTTON_WAIT: Duration = Duration::from_millis(400);
 
 /// A query as it is compared: lowercase letters and digits only.
 fn plain(query: &str) -> String {
@@ -171,7 +175,7 @@ impl Player {
             alice_until: Mutex::new(None),
             core_poll: Mutex::new(None),
             quick: Mutex::new(None),
-            core_toggle: Mutex::new(None),
+            button_at: Mutex::new(None),
             core_pause_hold: Mutex::new(None),
         });
         // Lets the music go back up when an end of conversation was missed.
@@ -429,13 +433,24 @@ impl Player {
 
     /// The core asked for the state just now: it follows this music (it polls about once a second while it does),
     /// so the pause button and Alice's mutual pause are its business.
-    /// The core asks for `op` («pause» or «resume»): whether it is the echo of the opposite one a moment ago (one
-    /// press of the button handled twice by the core), to be left undone.
-    pub fn core_toggle_is_echo(&self, op: &'static str) -> bool {
-        let mut last = self.core_toggle.lock().unwrap();
-        let echo = last.is_some_and(|(prev, at)| prev != op && at.elapsed() < TOGGLE_ECHO);
-        *last = if echo { None } else { Some((op, Instant::now())) };
-        echo
+    /// The pause button was pressed now (seen in Alice's log).
+    pub fn note_button(&self) {
+        *self.button_at.lock().unwrap() = Some(Instant::now());
+    }
+
+    /// A «pause» / «resume» from the core belongs to a press of the button: one within `BUTTON_WINDOW` of now, or
+    /// one that shows in the log within `BUTTON_WAIT` (the core's key reader comes first). Blocks up to `BUTTON_WAIT`.
+    pub fn button_near(&self) -> bool {
+        let started = Instant::now();
+        loop {
+            if self.button_at.lock().unwrap().is_some_and(|at| at.elapsed() < BUTTON_WINDOW) {
+                return true;
+            }
+            if started.elapsed() >= BUTTON_WAIT {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(40));
+        }
     }
 
     /// For `for_` from now a «pause» from the core is not done (see `core_pause_hold`).
@@ -693,18 +708,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn one_button_press_from_the_core_twice() {
+    fn the_cores_toggles_around_a_button_press() {
         let p = player();
-        // YaJarvis 0.10.29: a pause and a resume at once for one press; the second is its echo.
-        assert!(!p.core_toggle_is_echo("pause"));
-        assert!(p.core_toggle_is_echo("resume"));
-        // The next press, a moment later: a resume and its echo.
-        thread::sleep(TOGGLE_ECHO + Duration::from_millis(50));
-        assert!(!p.core_toggle_is_echo("resume"));
-        assert!(p.core_toggle_is_echo("pause"));
-        // The same twice is no echo («пауза» said twice).
-        assert!(!p.core_toggle_is_echo("pause"));
-        assert!(!p.core_toggle_is_echo("pause"));
+        // No press: the core's pause is its own (said, or from the panel), after a short wait.
+        let waited = Instant::now();
+        assert!(!p.button_near());
+        assert!(waited.elapsed() >= BUTTON_WAIT);
+        // A press seen in Alice's log: the core's toggles around it are its handling of that press.
+        p.note_button();
+        assert!(p.button_near());
+        // A press that shows in the log a moment after the core's call (its key reader is quicker).
+        let q = player();
+        let late = q.clone();
+        let pressing = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(150));
+            late.note_button();
+        });
+        assert!(q.button_near());
+        pressing.join().unwrap();
         // A pause held for a moment.
         p.hold_core_pause(Duration::from_millis(200));
         assert!(p.core_pause_held());

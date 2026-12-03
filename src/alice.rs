@@ -150,6 +150,8 @@ pub trait Speaker {
     /// For a few seconds a pause from the core is left undone: the plugin's music was just moved at Alice's request,
     /// and her player will start her own music too, which the core (0.10.29) takes for her music being asked for.
     fn hold_core_pause(&self);
+    /// The pause button was pressed: the core's own handling of it is left undone.
+    fn note_button(&self);
 }
 
 /// Alice's turns and whose music was played last, as her logs tell them.
@@ -221,8 +223,12 @@ impl Watch {
                 }
             }
             // The core follows this music: the button is its business (it pauses this source itself).
-            Event::Button if s.core_follows() => {}
-            Event::Button => match s.ours() {
+            // The plugin toggles its music itself, also when the core follows it: the core (0.10.29) handles one press
+            // twice and loses track of whose music plays when Alice's track starts with the same press.
+            Event::Button => match {
+                s.note_button();
+                s.ours()
+            } {
                 Some(true) => {
                     s.control(&Voice::Pause);
                     self.acted_at = Some(now);
@@ -321,6 +327,10 @@ impl Speaker for Station {
 
     fn hold_core_pause(&self) {
         self.0.hold_core_pause(CAUSED + Duration::from_secs(1));
+    }
+
+    fn note_button(&self) {
+        self.0.note_button();
     }
 
     fn pause_alice(&self) {
@@ -556,6 +566,7 @@ mod tests {
         fn hold_core_pause(&self) {
             self.done.borrow_mut().push("hold".into());
         }
+        fn note_button(&self) {}
     }
 
     fn playing() -> Fake {
@@ -776,11 +787,19 @@ mod tests {
     }
 
     #[test]
-    fn music_the_core_follows_is_the_cores() {
+    fn the_button_is_the_plugins_also_when_the_core_follows() {
+        // YaJarvis 0.10.29 on the speaker 03.12: the core handled one press twice and lost track of whose music
+        // played. The plugin toggles its music on each press itself and puts Alice's track back on pause.
         let (mut w, t) = (Watch::default(), Instant::now());
         let s = Fake { follows: true, ..playing() };
         w.on(Event::Button, t, &s);
-        w.on(Event::AliceMusic, t, &s);
+        w.on(Event::AliceMusic, t + Duration::from_millis(600), &s);
+        assert_eq!(done(&s), ["Pause", "pause Alice"]);
+        w.on(Event::Button, t + Duration::from_secs(3), &s);
+        w.on(Event::AliceMusic, t + Duration::from_secs(3) + Duration::from_millis(600), &s);
+        assert_eq!(done(&s), ["Resume", "pause Alice"]);
+        // Alice's music started on its own, long after: the core's business.
+        w.on(Event::AliceMusic, t + Duration::from_secs(60), &s);
         assert!(done(&s).is_empty());
     }
 
