@@ -189,6 +189,12 @@ impl SoundCloud {
                 control(&self.player, &other)
             }
         };
+        // With the music's state in the answer the core (0.10.29+) follows it at once, as after its own `play`: the
+        // web player's card, «пауза» without «Джарвис», the button, the ducking. Older cores read only the answer.
+        let state = provider::remote(&self.player);
+        if state["active"] == true || state["playing"] == true {
+            return Ok(serde_json::json!({"handled": true, "answer": text, "state": state}));
+        }
         Ok(Value::String(text))
     }
 

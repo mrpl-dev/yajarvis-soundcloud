@@ -62,8 +62,15 @@ class Plugin:
         return reply, secs
 
     def say(self, phrase):
+        """The answer to a quick phrase: a string, or {handled, answer, state} when the plugin's music is on (the
+        core 0.10.29+ follows that state at once). The answer only; the last state is kept in `said_state`."""
         reply, secs = self.call("command", phrase)
-        return reply.get("result"), secs
+        result = reply.get("result")
+        self.said_state = None
+        if isinstance(result, dict):
+            self.said_state = result.get("state")
+            result = result.get("answer") if result.get("handled") else None
+        return result, secs
 
     def alice(self, *lines):
         """Lines as Alice writes them to maind.log (taken from the speaker, 02.12)."""
@@ -234,6 +241,7 @@ def main():
     answer, secs = p.say("включи на Sound Cloud Тбили")
     print(f"     voice play -> {answer!r} in {secs:.1f} s")
     check(answer == "Включаю." or (answer or "").startswith("Ищу в SoundCloud:"), "a short answer, and the conversation is closed (no passthrough)")
+    check(bool(p.said_state) and p.said_state.get("active") is True, f"the answer carries the music's state for the core to follow: {p.said_state}")
     check(secs < 2, "«включи на Sound Cloud Тбили» within the 2 s of a command")
     eventually(lambda: p.music("state")[0]["result"]["state"]["playing"])
     before = p.music("state")[0]["result"]["state"]
