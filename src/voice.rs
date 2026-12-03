@@ -499,15 +499,18 @@ fn queue_control(words: &[String]) -> Option<Voice> {
     if starts("похож") {
         return Some(Voice::Related);
     }
-    // «Перемешай (очередь)», «включи вперемешку»; not «моё любимое вперемешку».
-    if words.iter().any(|w| SHUFFLE.contains(&w.as_str())) {
-        let rest = words.iter().map(String::as_str).filter(|w| {
-            !(SHUFFLE.contains(w) || PLAY_VERBS.contains(w) || FILLER.contains(w) || PREPOSITIONS.contains(w))
+    // «Перемешай (очередь)», «включи вперемешку»; not «моё любимое вперемешку». The recognizer splits a long word
+    // («Перемеш ай», heard on the speaker 03.12): what is left besides the queue's words is joined before comparing.
+    let rest: String = words
+        .iter()
+        .map(String::as_str)
+        .filter(|w| {
+            !(PLAY_VERBS.contains(w) || FILLER.contains(w) || PREPOSITIONS.contains(w))
                 && !matches!(*w, "очередь" | "треки" | "песни" | "все" | "soundcloud" | "порядке" | "порядок" | "сделай")
-        });
-        if rest.count() == 0 {
-            return Some(Voice::Shuffle);
-        }
+        })
+        .collect();
+    if SHUFFLE.contains(&rest.as_str()) {
+        return Some(Voice::Shuffle);
     }
     None
 }
@@ -794,6 +797,8 @@ mod tests {
         assert_eq!(parse("включи похожее", true), Some(Voice::Related));
         assert_eq!(parse("перемешай очередь", true), Some(Voice::Shuffle));
         assert_eq!(parse("перемешай", true), Some(Voice::Shuffle));
+        assert_eq!(parse("Перемеш ай", true), Some(Voice::Shuffle), "a word the recognizer split (heard on the speaker 03.12)");
+        assert_eq!(parse("пере мешай очередь", true), Some(Voice::Shuffle));
         // With the service's name: queue commands, not titles.
         assert_eq!(parse("саундклауд перемотай на минуту вперёд", false), seek(60, false));
         assert_eq!(parse("включи на саундклауд похожее", false), Some(Voice::Related));
