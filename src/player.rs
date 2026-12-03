@@ -196,6 +196,8 @@ pub struct Player {
     alice_until: Mutex<Option<Instant>>,
     /// When the core last asked for the state.
     core_poll: Mutex<Option<Instant>>,
+    /// Whether the core followed the music at the last look, and whether it stopped while the music played.
+    core_watch: Mutex<CoreWatch>,
     /// What the plugin's own quick phrase started last, and when: the core's request for the same music a moment
     /// later (the model hears the phrase too) takes this session over instead of starting the track again.
     quick: Mutex<Option<(String, Instant)>>,
@@ -211,6 +213,17 @@ pub struct Player {
     /// What was last written there, or read from there at the start.
     kept: Mutex<Option<Kept>>,
 }
+
+/// What `Player::watch_core` saw last.
+#[derive(Default)]
+struct CoreWatch {
+    followed: bool,
+    lost: bool,
+}
+
+/// The core asks for the state of the music it follows about once a second: no question for this long while the
+/// music plays means it has stopped following it.
+const CORE_LOST: Duration = Duration::from_secs(10);
 
 /// A «pause» / «resume» from the core this close to a press of the button is the core's handling of that press.
 const BUTTON_WINDOW: Duration = Duration::from_secs(2);
@@ -249,6 +262,7 @@ impl Player {
             duck_until: Mutex::new(None),
             alice_until: Mutex::new(None),
             core_poll: Mutex::new(None),
+            core_watch: Mutex::new(CoreWatch::default()),
             quick: Mutex::new(None),
             button_at: Mutex::new(None),
             core_pause_hold: Mutex::new(None),
@@ -261,6 +275,7 @@ impl Player {
             while let Some(player) = watch.upgrade() {
                 player.release_stale_duck();
                 player.keep(false);
+                player.watch_core();
                 drop(player);
                 thread::sleep(Duration::from_secs(1));
             }
@@ -631,6 +646,29 @@ impl Player {
 
     pub fn core_follows(&self) -> bool {
         self.core_poll.lock().unwrap().is_some_and(|t| t.elapsed() < CORE_POLL_GAP)
+    }
+
+    /// Says in the log when the core stops asking what plays while the plugin's music is on, and when it asks again.
+    /// The card of the web panel shows «Тишина» while the core does not follow: on 03.12 it did so in the middle of
+    /// «Тбили», and neither log told which side lost the music.
+    fn watch_core(&self) {
+        let on = self.playing_state().is_some();
+        let last = *self.core_poll.lock().unwrap();
+        let follows = last.is_some_and(|t| t.elapsed() < CORE_LOST);
+        let mut w = self.core_watch.lock().unwrap();
+        if on && w.followed && !follows {
+            let ago = last.map_or(0, |t| t.elapsed().as_secs());
+            let name = self.status().map(|s| s.name).unwrap_or_default();
+            eprintln!("player: ядро перестало спрашивать, что играет (последний раз {ago} с назад, играет «{name}»): карточка в панели покажет тишину");
+            w.lost = true;
+        } else if on && follows && w.lost {
+            eprintln!("player: ядро снова следит за музыкой");
+            w.lost = false;
+        }
+        if !on {
+            w.lost = false;
+        }
+        w.followed = follows;
     }
 
     /// Playing, paused, or nothing on.
@@ -1033,6 +1071,27 @@ mod tests {
         p.note_quick("тбили");
         p.stop();
         assert!(!p.takes_over_quick("тбили", Duration::from_secs(20)), "nothing plays any more");
+    }
+
+    #[test]
+    fn a_core_that_stops_asking_what_plays_is_noted() {
+        let p = player();
+        let lost = |p: &Player| p.core_watch.lock().unwrap().lost;
+        *p.current.lock().unwrap() = Some(Arc::new(Session { flags: Flags::new(), queue: Mutex::new(queue(vec![track(1, "Не уходи")])) }));
+        // Not asked yet: nothing is lost.
+        p.watch_core();
+        assert!(!lost(&p));
+        p.note_core_poll();
+        p.watch_core();
+        *p.core_poll.lock().unwrap() = Some(Instant::now() - Duration::from_secs(5));
+        p.watch_core();
+        assert!(!lost(&p), "a slow question or two is not a lost core");
+        *p.core_poll.lock().unwrap() = Some(Instant::now() - Duration::from_secs(11));
+        p.watch_core();
+        assert!(lost(&p));
+        p.note_core_poll();
+        p.watch_core();
+        assert!(!lost(&p), "asks again");
     }
 
     #[test]

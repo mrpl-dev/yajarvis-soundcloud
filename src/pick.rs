@@ -350,6 +350,7 @@ const GENRES: &[(&[&str], &str)] = &[
     (&["хип хоп", "хипхоп", "hip hop"], "hip-hop"),
     // SoundCloud finds nothing for a tag of two Russian words.
     (&["русский рэп", "русский реп", "русский хип хоп"], "russian rap"),
+    (&["русский рок"], "russian rock"),
     (&["джаз", "jazz"], "jazz"),
     (&["блюз", "blues"], "blues"),
     // The most played of «classical» are songs of every kind marked so; «classical music» is Liszt, Mozart, Chopin.
@@ -388,10 +389,25 @@ const GENRE_FILLER: &[&str] = &[
 /// The SoundCloud tag of a request that names only a genre or a mood: «техно», «что-нибудь спокойное», «музыку для
 /// сна». `None` for anything else: a title, an artist, a genre with more words to it («техно 90-х»).
 pub fn genre(query: &str) -> Option<&'static str> {
+    let said = genre_words(query);
+    GENRES.iter().find(|(names, _)| names.contains(&said.as_str())).map(|(_, tag)| *tag)
+}
+
+/// The words of a request as `GENRES` names them: lowercase, «ё» as «е», no hyphens, no `GENRE_FILLER`.
+fn genre_words(query: &str) -> String {
     let plain = query.to_lowercase().replace('ё', "е").replace('-', " ");
     let words: Vec<&str> = plain.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty() && !GENRE_FILLER.contains(w)).collect();
-    let said = words.join(" ");
-    GENRES.iter().find(|(names, _)| names.contains(&said.as_str())).map(|(_, tag)| *tag)
+    words.join(" ")
+}
+
+/// Whether the request is the start of a genre's name of more words and nothing else: «русский» of «русский рэп»,
+/// «дип» of «дип хаус». Such a phrase is still being said: on 03.12 «включи русский» reached the plugin before
+/// «рэп» and played «Русский размер».
+pub fn genre_begun(query: &str) -> bool {
+    let said = genre_words(query);
+    !said.is_empty()
+        && genre(query).is_none()
+        && GENRES.iter().flat_map(|(names, _)| names.iter()).any(|name| name.strip_prefix(said.as_str()).is_some_and(|rest| rest.starts_with(' ')))
 }
 
 // A tag on SoundCloud is whatever an uploader added, and the most played tracks of a mood are mostly hits with every
@@ -406,25 +422,33 @@ const NOT_MUSIC: &[&str] = &[
 /// Styles too loud for a calm mood.
 const LOUD: &[&str] = &[
     "rap", "hip hop", "hiphop", "trap", "drill", "phonk", "edm", "dance", "dubstep", "house", "techno", "hardstyle", "metal", "punk", "pop",
-    "workout", "gym", "party", "club", "banger",
+    "dnb", "drum bass", "drum and bass", "drumnbass", "jungle", "breakcore", "hardcore", "workout", "gym", "party", "club", "banger",
 ];
 /// Styles too quiet for a lively mood.
 const QUIET: &[&str] = &["sleep", "sleeping", "lullaby", "meditation", "relax", "relaxing", "ambient", "calm"];
-/// The moods among the tags of `GENRES` and the words of a track's genre or tags that go against each.
-const MOODS: &[(&str, &[&[&str]])] = &[
-    ("chill", &[LOUD, NOT_MUSIC]),
-    ("relax", &[LOUD, NOT_MUSIC]),
-    ("sleep", &[LOUD, NOT_MUSIC]),
-    ("study", &[LOUD, NOT_MUSIC]),
-    ("meditation", &[LOUD]),
-    ("sad", &[&["party", "happy", "workout", "gym", "club", "banger"], NOT_MUSIC]),
-    ("happy", &[QUIET, &["sad"], NOT_MUSIC]),
-    ("workout", &[QUIET, NOT_MUSIC]),
-    ("party", &[QUIET, NOT_MUSIC]),
-    ("dance", &[QUIET, NOT_MUSIC]),
-    ("energetic", &[QUIET, NOT_MUSIC]),
-    ("romantic", &[NOT_MUSIC]),
-    ("christmas", &[NOT_MUSIC]),
+/// The genres a calm mood is made of, as words of a track's own genre. A track of another genre or of none is not
+/// played for it: «спокойное» of 03.12 began with jungle that had no genre and «chill» among its tags.
+const CALM: &[&str] = &[
+    "ambient", "chill", "chillout", "chillwave", "lofi", "lo fi", "downtempo", "trip hop", "lounge", "piano", "classical", "neoclassical",
+    "instrumental", "jazz", "blues", "soul", "r b", "rnb", "indie", "acoustic", "folk", "singer songwriter", "soundtrack", "electronic",
+    "soultronica", "new age", "relax", "relaxing", "relaxation", "sleep", "study", "meditation", "easy listening",
+];
+/// The moods among the tags of `GENRES`: the words of a track's genre or tags that go against each, and the genres
+/// it is made of (none: any).
+const MOODS: &[(&str, &[&[&str]], &[&str])] = &[
+    ("chill", &[LOUD, NOT_MUSIC], CALM),
+    ("relax", &[LOUD, NOT_MUSIC], CALM),
+    ("sleep", &[LOUD, NOT_MUSIC], CALM),
+    ("study", &[LOUD, NOT_MUSIC], CALM),
+    ("meditation", &[LOUD], CALM),
+    ("sad", &[&["party", "happy", "workout", "gym", "club", "banger"], NOT_MUSIC], &[]),
+    ("happy", &[QUIET, &["sad"], NOT_MUSIC], &[]),
+    ("workout", &[QUIET, NOT_MUSIC], &[]),
+    ("party", &[QUIET, NOT_MUSIC], &[]),
+    ("dance", &[QUIET, NOT_MUSIC], &[]),
+    ("energetic", &[QUIET, NOT_MUSIC], &[]),
+    ("romantic", &[NOT_MUSIC], &[]),
+    ("christmas", &[NOT_MUSIC], &[]),
 ];
 
 /// A genre's tracks whose own genre names it are taken, when there are at least this many of them: «jazz» finds pop
@@ -434,6 +458,7 @@ const OWN_GENRE_ENOUGH: usize = 10;
 const GENRE_NAMES: &[(&str, &[&str])] = &[
     ("classical music", &["classical", "piano", "baroque", "orchestral"]),
     ("russian rap", &["rap", "hip hop", "рэп"]),
+    ("russian rock", &["rock", "рок"]),
     ("drum & bass", &["drum bass", "drum and bass", "drum n bass", "dnb"]),
     ("lofi", &["lofi", "lo fi"]),
     ("hip-hop", &["hip hop", "rap"]),
@@ -443,7 +468,7 @@ const GENRE_NAMES: &[(&str, &[&str])] = &[
 
 /// Whether the tag is a mood («chill»), not a genre («techno»).
 fn is_mood(tag: &str) -> bool {
-    MOODS.iter().any(|(mood, _)| *mood == tag)
+    MOODS.iter().any(|(mood, ..)| *mood == tag)
 }
 
 /// Whether the track's own genre names the genre of the tag: «Hip-hop & Rap» names «russian rap», «Pop» does not
@@ -484,16 +509,22 @@ fn other_alphabet(text: &str) -> bool {
 }
 
 /// Why the track found by the tag of a genre or a mood is not played for it, `None` when it fits: its title is in
-/// another alphabet, or (a mood) its genre or tags name what goes against the mood, or it is longer than a song.
+/// another alphabet; or (a mood) its own genre is not one the mood is made of, its genre or tags name what goes
+/// against the mood, or it is longer than a song.
 pub fn unfit(tag: &str, t: &Track) -> Option<&'static str> {
     if other_alphabet(&t.name()) {
         return Some("другой алфавит");
     }
-    let against = MOODS.iter().find(|(mood, _)| *mood == tag)?.1;
-    let about = crate::sc::plain_letters(&format!("{} {}", t.genre.as_deref().unwrap_or(""), t.tag_list.as_deref().unwrap_or("")));
+    let (_, against, made_of) = MOODS.iter().find(|(mood, ..)| *mood == tag)?;
+    let genre = crate::sc::plain_letters(t.genre.as_deref().unwrap_or(""));
+    let about = crate::sc::plain_letters(&format!("{genre} {}", t.tag_list.as_deref().unwrap_or("")));
     let line = format!(" {} ", words(&about).join(" "));
     if let Some(word) = against.iter().flat_map(|list| list.iter()).find(|w| line.contains(&format!(" {w} "))) {
         return Some(*word);
+    }
+    let own = format!(" {} ", words(&genre).join(" "));
+    if !made_of.is_empty() && !made_of.iter().any(|g| own.contains(&format!(" {g} "))) {
+        return Some(if own.trim().is_empty() { "без жанра" } else { "другой жанр" });
     }
     if t.duration.is_some_and(|d| d > LONG_MS) {
         return Some("длинная запись");
@@ -525,6 +556,14 @@ mod tests {
         // A title, an artist, a genre with more to it: searched as said.
         for said in ["тбили", "кто там", "linkin park", "техно 90-х", "рок н ролл", "спокойной ночи", "музыку"] {
             assert_eq!(genre(said), None, "{said}");
+        }
+        assert_eq!(genre("русский рок"), Some("russian rock"));
+        // The start of a genre's name: still being said.
+        for said in ["русский", "русский хип", "дип", "драм н", "хип"] {
+            assert!(genre_begun(said), "{said}");
+        }
+        for said in ["русский рэп", "русский размер", "техно", "deep purple", "тбили", "музыку", ""] {
+            assert!(!genre_begun(said), "{said}");
         }
     }
 
@@ -562,6 +601,12 @@ mod tests {
         let moby = tagged("Moby", "Porcelain", "Electronic", "", 4);
         let piano = tagged("Virginio Aiello", "Van Gogh", "Piano", "neoclassical Classical Sad study sleep Relax", 3);
         assert_eq!((unfit("chill", &antent), unfit("chill", &moby), unfit("sleep", &piano)), (None, None, None));
+        // The first track of «спокойное» on the speaker with 0.0.27: jungle without a genre. And a rapper's genre.
+        let jungle = tagged("BLKSMIITH", "7.SR20DET", "", "jungle chill depressive smootth dnb drumnbass too vapourtrap", 4);
+        assert_eq!(unfit("chill", &jungle), Some("dnb"));
+        assert_eq!(unfit("chill", &tagged("BLKSMIITH", "7.SR20DET", "", "chill depressive", 4)), Some("без жанра"));
+        assert_eq!(unfit("chill", &tagged("Уриил", "парень все (prod glossalia)", "jugg", "xaviersobased \"jugg \" chill", 2)), Some("другой жанр"));
+        assert_eq!(unfit("chill", &tagged("Ark Patrol", "Let Go", "Soultronica", "Future Chill Down-tempo", 4)), None);
         // A genre is its tag: rap is not against it, and a long set is a set.
         assert_eq!((unfit("hip-hop", &rap), unfit("ambient", &long)), (None, None));
         // Sad songs come in any style; a party is not one of them.

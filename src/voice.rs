@@ -161,8 +161,9 @@ const UNFINISHED: &[&str] = &[
     "наша", "нашу", "наши", "ваше", "ваш", "ваша", "вашу", "ваши",
 ];
 
+/// Also unfinished: the start of a genre's name of more words («включи русский» of «…русский рэп»).
 fn unfinished(query: &[&str]) -> bool {
-    query.last().is_some_and(|w| UNFINISHED.contains(w))
+    query.last().is_some_and(|w| UNFINISHED.contains(w)) || crate::pick::genre_begun(&query.join(" "))
 }
 
 /// The words that «-нибудь», «-то», «-либо» are split off of.
@@ -954,6 +955,21 @@ mod tests {
         assert_eq!(parse("саундклауд включи какую-нибудь грустную музыку", false), play("грустную музыку"));
         // The service's name at the end: the phrase is whole, «something» there is a request for anything.
         assert_eq!(parse("включи что-нибудь на саундклауд", false), Some(Voice::PlayWhat));
+    }
+
+    #[test]
+    fn the_start_of_a_genres_name_is_still_being_said() {
+        // Heard on the speaker 03.12: «включи русский» of «включи русский рэп» while the music played, searched as a
+        // title: «Русский размер».
+        for phrase in ["включи русский", "саундклауд включи русский", "включи дип", "поставь драм н", "включи хип"] {
+            assert_eq!(parse(phrase, true), None, "{phrase}");
+        }
+        assert_eq!(parse("включи русский рэп", true), play("русский рэп"));
+        assert_eq!(parse("включи русский рок", true), play("русский рок"));
+        assert_eq!(parse("включи дип хаус", true), play("дип хаус"));
+        // Not the start of a genre: a title.
+        assert_eq!(parse("включи русский размер", true), play("русский размер"));
+        assert_eq!(parse("включи deep purple", true), play("deep purple"));
     }
 
     #[test]
