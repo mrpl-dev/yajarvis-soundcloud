@@ -1,9 +1,9 @@
 //! Voice phrases the plugin takes without the model: «включи на саундклауд …», «пауза», «дальше».
 //!
 //! The core hands over the phrase lowercased and without «Джарвис», but with the recognizer's habits: «Sound Cloud»,
-//! «саунд-клауд», «саундклаут», «саундклауде», commas and full stops. A phrase that is not ours must come back as
-//! `None`, so the core goes on with its own handlers (Alice, YouTube, the model). The plugin is asked before Alice
-//! and the model, so every phrase it takes by mistake is lost to them: when in doubt, `None`.
+//! «саунд-клауд», «саундклаут», «саундклауде», «саунд кла уд», commas and full stops. A phrase that is not ours must
+//! come back as `None`, so the core goes on with its own handlers (Alice, YouTube, the model). The plugin is asked
+//! before Alice and the model, so every phrase it takes by mistake is lost to them: when in doubt, `None`.
 
 use std::time::{Duration, Instant};
 
@@ -99,6 +99,26 @@ fn words(phrase: &str) -> Vec<String> {
                 out.push("soundcloud".to_owned());
                 i += 2;
                 continue;
+            }
+            // «Саунд кла уд», «сау нд клауд»: three pieces, the first two the start of the name. Heard on the speaker
+            // 04.12 with core 0.10.30, which glues ChatGPT's pieces as they come, so the spaces are ChatGPT's own:
+            // «включи русский рэп на саунд кла уд» was a search for «русский рэп кла уд».
+            let start = format!("{w}{next}");
+            if !is_service(w) && service_start(&start) {
+                match tokens.get(i + 2) {
+                    Some(third) if !is_service(third) && is_service(&format!("{start}{third}")) => {
+                        out.push("soundcloud".to_owned());
+                        i += 3;
+                        continue;
+                    }
+                    // «…на саунд кла»: the rest of the name is still on its way, not a word of the title.
+                    None => {
+                        out.push("soundcloud".to_owned());
+                        i += 2;
+                        continue;
+                    }
+                    Some(_) => {}
+                }
             }
         }
         // «Что -нибудь», «что то»: the recognizer splits «что-нибудь» at its hyphen (heard on the speaker 03.12:
@@ -905,6 +925,24 @@ mod tests {
         }
         assert_eq!(parse("включи саунд", true), None, "the name is still being said");
         assert_eq!(parse_answer("саундтрек к матрице"), play("саундтрек к матрице"), "a real word that starts alike");
+    }
+
+    #[test]
+    fn the_name_in_three_pieces() {
+        // Heard on the speaker 04.12 with core 0.10.30: «Включи русский рэп на Саунд кла уд» was a search for
+        // «русский рэп кла уд».
+        assert_eq!(parse("Включи русский рэп на Саунд кла уд", true), play("русский рэп"));
+        assert_eq!(parse("включи тбили на сау нд клауд", false), play("тбили"));
+        assert_eq!(parse("включи на саунд кла уде тбили", false), play("тбили"));
+        assert_eq!(parse("саунд кла уд дальше", true), Some(Voice::Next));
+        assert_eq!(parse("sound clo ud тест", false), Some(Voice::SelfTest));
+        // The rest of the name is still on its way: the title before it is whole, the name alone waits.
+        assert_eq!(parse("включи русский рэп на саунд кла", false), play("русский рэп"));
+        for phrase in ["саунд кла уд", "саунд кла", "ну сау нд клауд"] {
+            assert_eq!(parse(phrase, true), None, "{phrase}");
+        }
+        // Words that only start alike stay words of the title.
+        assert_eq!(parse("включи на саундклауд саунд кино", false), play("саунд кино"));
     }
 
     #[test]
