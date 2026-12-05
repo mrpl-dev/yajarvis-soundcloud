@@ -160,6 +160,9 @@ struct Queue {
     repeat: bool,
     /// Where the first track starts (a queue kept from the last run goes on where it was), ms.
     start_ms: u64,
+    /// The track the panel's «Убрать» took off last. A track tapped in the panel's queue is taken off first and
+    /// asked for right after: it plays from here, without asking SoundCloud for it again.
+    taken: Option<Track>,
 }
 
 struct Session {
@@ -343,6 +346,7 @@ impl Player {
             filling: fill_now,
             repeat: false,
             start_ms: from_ms,
+            taken: None,
         };
         let session = Arc::new(Session { flags, queue: Mutex::new(queue) });
         *current = Some(session.clone());
@@ -464,6 +468,37 @@ impl Player {
     pub fn skip(&self, by: i32) -> bool {
         let Some(s) = self.session().filter(|s| s.queue.lock().unwrap().running) else { return false };
         s.queue.lock().unwrap().advance = by;
+        s.flags.paused.store(false, Ordering::Release);
+        s.flags.stop.store(true, Ordering::Release);
+        s.flags.cut_sink();
+        true
+    }
+
+    /// The panel's «Убрать»: takes the track `at` places after the current one off the queue; false if there is none.
+    pub fn unqueue(&self, at: usize) -> bool {
+        self.session().is_some_and(|s| take_upcoming(&mut s.queue.lock().unwrap(), at))
+    }
+
+    /// The track with `id` the playing queue has, or has just had taken off by the panel.
+    pub fn queued_track(&self, id: u64) -> Option<Track> {
+        let s = self.session()?;
+        let q = s.queue.lock().unwrap();
+        if !q.running || q.retired {
+            return None;
+        }
+        q.tracks.iter().chain(q.taken.iter()).find(|t| t.id == id).cloned()
+    }
+
+    /// Plays `track` now, and the queue goes on after it as it was (a track tapped in the panel's queue); false if no
+    /// queue plays.
+    pub fn play_now(&self, track: Track) -> bool {
+        let Some(s) = self.session() else { return false };
+        let mut q = s.queue.lock().unwrap();
+        if !put_next(&mut q, track) {
+            return false;
+        }
+        q.advance = 1;
+        drop(q);
         s.flags.paused.store(false, Ordering::Release);
         s.flags.stop.store(true, Ordering::Release);
         s.flags.cut_sink();
@@ -722,6 +757,32 @@ fn merge(queue: &mut Queue, tracks: Vec<Track>, at: Insert) -> usize {
     added
 }
 
+/// Takes the track `at` places after the current one off the queue, into `taken`; false if there is none (the
+/// panel's look at the queue may be a moment old).
+fn take_upcoming(queue: &mut Queue, at: usize) -> bool {
+    let i = (queue.index + 1).saturating_add(at);
+    if !queue.running || queue.retired || i >= queue.tracks.len() {
+        return false;
+    }
+    queue.taken = Some(queue.tracks.remove(i));
+    true
+}
+
+/// Puts `track` right after the current one (from further on in the queue it moves there, not doubles), for `next`
+/// to play; the rest of the queue stays as it was. False if the queue does not play.
+fn put_next(queue: &mut Queue, track: Track) -> bool {
+    if !queue.running || queue.retired || queue.index >= queue.tracks.len() {
+        return false;
+    }
+    let at = queue.index + 1;
+    if let Some(i) = queue.tracks.iter().skip(at).position(|t| t.id == track.id) {
+        queue.tracks.remove(at + i);
+    }
+    queue.tracks.insert(at, track);
+    queue.tracks.truncate(MAX_QUEUE.max(at + 1));
+    true
+}
+
 /// Fetches the tracks like `seed` on a thread of its own and adds them to the session's queue.
 fn spawn_fill(client: &Client, session: &Arc<Session>, seed: Track, at: Insert) {
     let (client, filled) = (client.clone(), session.clone());
@@ -946,7 +1007,7 @@ mod tests {
     }
 
     fn queue(tracks: Vec<Track>) -> Queue {
-        Queue { tracks, index: 0, advance: 0, error: None, running: true, retired: false, radio: true, filling: false, repeat: false, start_ms: 0 }
+        Queue { tracks, index: 0, advance: 0, error: None, running: true, retired: false, radio: true, filling: false, repeat: false, start_ms: 0, taken: None }
     }
 
     #[test]
@@ -1005,6 +1066,44 @@ mod tests {
 
     fn ids(q: &Queue) -> Vec<u64> {
         q.tracks.iter().map(|t| t.id).collect()
+    }
+
+    #[test]
+    fn a_track_tapped_in_the_panel_plays_next_and_the_queue_goes_on() {
+        // Heard on the speaker 05.12: a tap on a track of the panel's queue did nothing. The panel takes the track
+        // off («Убрать», by its place after the current one), then asks to play it by its id.
+        let mut q = queue((1..=6).map(|i| track(i, &format!("t{i}"))).collect());
+        q.index = 1;
+        assert!(take_upcoming(&mut q, 2));
+        assert_eq!(ids(&q), [1, 2, 3, 4, 6]);
+        assert_eq!(q.taken.as_ref().map(|t| t.id), Some(5));
+        assert!(put_next(&mut q, track(5, "t5")));
+        assert_eq!(ids(&q), [1, 2, 5, 3, 4, 6], "right after the current one, the rest as it was");
+        // One further on that was not taken off moves there, it does not double.
+        assert!(put_next(&mut q, track(6, "t6")));
+        assert_eq!(ids(&q), [1, 2, 6, 5, 3, 4]);
+        // Nothing at the place (the panel's look was a moment old); a queue that has ended.
+        assert!(!take_upcoming(&mut q, 9));
+        assert_eq!(ids(&q).len(), 6);
+        q.running = false;
+        assert!(!take_upcoming(&mut q, 0) && !put_next(&mut q, track(7, "t7")));
+    }
+
+    #[test]
+    fn the_player_plays_a_queued_track_now() {
+        let p = player();
+        assert!(!p.unqueue(0) && p.queued_track(3).is_none() && !p.play_now(track(3, "t3")), "nothing plays");
+        let mut q = queue((1..=4).map(|i| track(i, &format!("t{i}"))).collect());
+        q.index = 0;
+        let session = Arc::new(Session { flags: Flags::new(), queue: Mutex::new(q) });
+        *p.current.lock().unwrap() = Some(session.clone());
+        assert!(p.unqueue(1), "«Убрать» of the second one after the current one");
+        let tapped = p.queued_track(3).expect("the track just taken off is still known");
+        assert!(p.queued_track(99).is_none());
+        assert!(p.play_now(tapped));
+        let q = session.queue.lock().unwrap();
+        assert_eq!((ids(&q), q.advance), (vec![1, 3, 2, 4], 1));
+        assert!(session.flags.stop.load(Ordering::Acquire), "the current track is stopped for the worker to move on");
     }
 
     #[test]

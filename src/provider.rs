@@ -312,6 +312,13 @@ pub fn handle(player: &Arc<Player>, op: &str, args: &Value) -> Result<Value, Str
         "play_id" => {
             let id = text("id");
             let Ok(id) = id.trim_start_matches("sc:").parse::<u64>() else { return Err(format!("неизвестный трек {id}")) };
+            // A track tapped in the panel's queue: it plays now, and the queue goes on after it as it was.
+            if let Some(track) = player.queued_track(id) {
+                if player.play_now(track.clone()) {
+                    eprintln!("soundcloud: панель: включаю из очереди {}", track.name());
+                    return Ok(json!({"value": track_json(&track), "state": remote(player)}));
+                }
+            }
             let ticket = player.begin();
             let tracks = player.client().by_ids(&[id]).map_err(|e| failed(e.as_ref()))?;
             let first = tracks.first().cloned().ok_or("этот трек в SoundCloud не играется")?;
@@ -387,6 +394,13 @@ pub fn handle(player: &Arc<Player>, op: &str, args: &Value) -> Result<Value, Str
         }
         "stop" => done(player, player.stop()),
         "next" => done(player, player.skip(1)),
+        // The panel's «Убрать» (and the first half of a tap on a track of its queue): `index` counts from the track
+        // after the current one. Nothing at it is no failure: the panel's look may be a moment old, and after this it
+        // asks to play the tapped track by its id.
+        "unqueue" => {
+            let at = args.get("index").and_then(Value::as_u64).ok_or("не сказано, какой трек убрать")?;
+            done(player, player.unqueue(usize::try_from(at).unwrap_or(usize::MAX)))
+        }
         "prev" => done(player, player.skip(-1)),
         "repeat" => done(player, player.set_repeat(args.get("on").and_then(Value::as_bool).unwrap_or(true))),
         "seek" => {
@@ -441,12 +455,15 @@ mod tests {
             assert_eq!(out["value"], false, "{op}");
             assert_eq!(out["state"]["active"], false, "{op}");
         }
+        // The panel's «Убрать» with nothing playing: nothing to take off, and no failure that would stop its tap.
+        assert_eq!(handle(&p, "unqueue", &json!({"index": 0})).unwrap()["value"], false);
+        assert!(handle(&p, "unqueue", &Value::Null).unwrap_err().contains("какой трек"));
     }
 
     #[test]
     fn what_cannot_be_done_is_unknown_to_the_core() {
         let p = player();
-        for op in ["like", "propose", "respond", "unqueue", "whatever"] {
+        for op in ["like", "propose", "respond", "whatever"] {
             let err = handle(&p, op, &json!({"query": "x"})).unwrap_err();
             assert!(err.contains("неизвестная"), "{op}: {err}");
         }

@@ -218,6 +218,22 @@ def main():
     print(f"     enqueue -> {reply.get('result', reply).get('value')} in {secs:.1f} s")
     check(reply.get("result", {}).get("value", {}).get("Title"), "enqueue adds a track while playing")
 
+    # The queue on the panel's «Плеер» (core 0.10.31): «Убрать» takes a track off by its place after the current one;
+    # a tap takes it off, then asks to play it by its id. It plays now, and the queue goes on after it as it was.
+    snap = p.music("snapshot")[0]["result"]["value"]
+    queued, first, tapped = snap["queue"], snap["next"][0], snap["next"][1]
+    reply, _ = p.music("unqueue", index=1)
+    check(reply["result"]["value"] is True, "unqueue: the panel's «Убрать»")
+    snap = p.music("snapshot")[0]["result"]["value"]
+    check(snap["queue"] == queued - 1 and all(t["ID"] != tapped["ID"] for t in snap["next"]), "the track is off the queue")
+    reply, secs = p.music("play_id", id=tapped["ID"], title=tapped["Title"], author=tapped["Author"])
+    check(reply.get("result", {}).get("value", {}).get("ID") == tapped["ID"] and secs < 2,
+          f"play_id of the track just taken off: no new search ({secs:.1f} s)")
+    check(eventually(lambda: p.music("snapshot")[0]["result"]["value"]["track"]["ID"] == tapped["ID"]), "the tapped track plays now")
+    snap = p.music("snapshot")[0]["result"]["value"]
+    print(f"     after the tap: {snap['track']['Title']!r}, then {snap['next'][0]['Title']!r}")
+    check(snap["next"][0]["ID"] == first["ID"], "the queue goes on after it as it was")
+
     reply, _ = p.music("stop")
     check(reply["result"]["value"] is True and reply["result"]["state"]["active"] is False, "stop: not active any more")
     reply, _ = p.music("state")
