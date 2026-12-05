@@ -125,6 +125,22 @@ def status_of(p):
     return answer or ""
 
 
+def started(p, reply, secs, what, asked=None):
+    """The core's request to play: answered within its 1.5 s and the way, with the track, or with what was asked for
+    while the search goes on (0.0.33: the core serves the plugin's calls one at a time); then the music plays."""
+    res = reply.get("result", {})
+    value = res.get("value") if isinstance(res.get("value"), dict) else {}
+    early = value.get("ID") == ""
+    print(f"     {what} -> {value.get('Title')!r}{' (answered before the search was done)' if early else ''} in {secs:.1f} s")
+    check(secs < 3 and res.get("state", {}).get("active") is True, f"{what}: answered in {secs:.1f} s, the source active")
+    if early:
+        check(asked is None or value.get("Title") == asked, f"{what}: the early answer names what was asked for")
+    else:
+        check(value.get("ID", "").startswith("sc:") and res["state"]["playing"] is True, f"{what}: the track and a playing state")
+    check(eventually(lambda: p.music("state")[0]["result"]["state"]["playing"], secs=40), f"{what}: plays")
+    return value
+
+
 KEPT = ROOT / "dist" / "queue.json"
 
 
@@ -155,11 +171,7 @@ def main():
     check(eventually(lambda: p.music("state")[0]["result"]["state"]["active"] is False), "idle: the source is not active (the core stops asking)")
 
     reply, secs = p.music("play", query="тбили")
-    res = reply.get("result", {})
-    print(f"     music play -> {res.get('value', reply)} in {secs:.1f} s")
-    check(res.get("value", {}).get("Title") and res.get("state", {}).get("playing") is True and res["state"]["active"] is True,
-          "play answers with the track and a playing, active state")
-    check(res.get("value", {}).get("ID", "").startswith("sc:") and secs < 10, "the track's id is ours, the answer comes in seconds")
+    started(p, reply, secs, "music play «тбили»", asked="тбили")
 
     eventually(lambda: p.music("state")[0]["result"]["state"]["pos"] > 0)
     reply, _ = p.music("state")
@@ -214,9 +226,11 @@ def main():
     reply, _ = p.music("seek", delta=30, abs=False)
     check(reply["result"]["value"] is True, "seek forward 30 s")
 
+    queued = p.music("snapshot")[0]["result"]["value"]["queue"]
     reply, secs = p.music("enqueue", query="boulevard depo")
     print(f"     enqueue -> {reply.get('result', reply).get('value')} in {secs:.1f} s")
-    check(reply.get("result", {}).get("value", {}).get("Title"), "enqueue adds a track while playing")
+    check(reply.get("result", {}).get("value", {}).get("Title") and secs < 3, "enqueue answers while playing")
+    check(eventually(lambda: p.music("snapshot")[0]["result"]["value"]["queue"] > queued), "enqueue adds the track")
 
     # The queue on the panel's «Плеер» (core 0.10.31): «Убрать» takes a track off by its place after the current one;
     # a tap takes it off, then asks to play it by its id. It plays now, and the queue goes on after it as it was.
@@ -239,17 +253,27 @@ def main():
     reply, _ = p.music("state")
     check(reply["result"]["state"]["active"] is False and reply["result"]["state"]["playing"] is False, "state after stop")
 
-    reply, _ = p.music("propose", query="что-нибудь интересное")
-    check("неизвестная" in reply.get("error", ""), f"propose is unknown, the core falls back to play: {reply}")
+    # «Подбери сам» (the core's `propose`) with no profile and nothing on: asks what, in words the core does not take
+    # for an unknown operation (it would play the words as a title).
+    reply, _ = p.music("propose", query="что-нибудь интересное из моих рекомендаций")
+    err = reply.get("error", "")
+    check("назовите жанр" in err and "неизвест" not in err, f"propose with nothing to go by asks what: {reply}")
     reply, _ = p.music("like", liked=True)
     check("неизвестная" in reply.get("error", ""), "like is unknown (no account)")
 
-    reply, _ = p.music("play", query="skrillex")
-    print(f"     music play skrillex -> {reply.get('result', reply).get('value')}")
-    check(reply.get("result", {}).get("value", {}).get("Author") == "Skrillex", "an artist's name plays the artist's account")
-    reply, secs = p.music("related")
+    reply, secs = p.music("play", query="skrillex")
+    started(p, reply, secs, "music play «skrillex»", asked="skrillex")
+    check(eventually(lambda: (p.music("state")[0]["result"]["state"]["cur"] or {}).get("Author") == "Skrillex"), "an artist's name plays the artist's account")
+    # The core's «дальше» (its `related`, the model's «next»): the next track of the queue, in the words after which
+    # the core ends the conversation.
+    coming = p.music("snapshot")[0]["result"]["value"]["next"][0]
+    reply, secs = p.music("related", expected="")
     print(f"     related -> {reply.get('result', reply).get('value')} in {secs:.1f} s")
-    check(str(reply.get("result", {}).get("value", "")).startswith("Включаю похожее:"), "related starts the tracks like the current one")
+    check(reply.get("result", {}).get("value") == f"Включил «{coming['Author']} — {coming['Title']}».", "related plays the next track and says «Включил «…».»")
+    check(eventually(lambda: (p.music("state")[0]["result"]["state"]["cur"] or {}).get("ID") == coming["ID"]), "the next track plays")
+    # «Подбери сам» with no profile while something plays: the tracks like it.
+    reply, secs = p.music("propose", query="включи что-нибудь сам")
+    started(p, reply, secs, "propose «включи что-нибудь сам» with music on")
     p.music("stop")
 
     # «Моё любимое»: without a profile the reason in words; with an open one (Skrillex's) its likes.
@@ -258,8 +282,14 @@ def main():
     p.send({"method": "configure", "params": {"proxy": "", "originals": "да", "volume": 100, "profile": "https://soundcloud.com/skrillex/likes"}})
     p.read()
     reply, secs = p.music("play_liked", shuffle=True)
-    print(f"     play_liked shuffle -> {reply.get('result', reply).get('value')} in {secs:.1f} s")
-    check(reply.get("result", {}).get("state", {}).get("playing") is True, "the core's play_liked plays the profile's likes")
+    started(p, reply, secs, "the core's play_liked (the profile's likes)", asked="ваше любимое")
+    p.music("stop")
+    reply, secs = p.music("propose", query="подбери сам")
+    started(p, reply, secs, "propose «подбери сам» with a profile (its likes shuffled)", asked="подборку на ваш вкус")
+    p.music("stop")
+    reply, secs = p.music("propose", query="что-нибудь из linkin park")
+    started(p, reply, secs, "propose «что-нибудь из linkin park»", asked="linkin park")
+    check(eventually(lambda: "LINKIN" in (p.music("state")[0]["result"]["state"]["cur"] or {}).get("Author", "").upper()), "what is said besides the request is played")
     p.music("stop")
     answer, secs = p.say("включи моё любимое")
     print(f"     «включи моё любимое» -> {answer!r} in {secs:.1f} s")
@@ -271,8 +301,7 @@ def main():
     p.send({"method": "configure", "params": {"proxy": "", "originals": "да", "volume": 100, "profile": "flume"}})
     p.read()
     reply, secs = p.music("play_playlist", query="паласес", shuffle=False, queue=False)
-    print(f"     play_playlist «паласес» -> {reply.get('result', reply).get('value', {}).get('Title')!r} in {secs:.1f} s")
-    check(reply.get("result", {}).get("state", {}).get("playing") is True, "the core's play_playlist plays the profile's playlist")
+    started(p, reply, secs, "the core's play_playlist «паласес» (the profile's playlist)", asked="паласес")
     p.music("stop")
     answer, _ = p.say("саундклауд мой плейлист паласес")
     check(answer in ("Включаю.", "Ищу в SoundCloud: паласес."), f"«саундклауд мой плейлист паласес» -> {answer!r}")
@@ -280,7 +309,10 @@ def main():
 
     reply, _ = p.music("play", query="zzzzqqqqxxxx9876543210notatrack")
     print(f"     nothing -> {reply}")
-    check("ничего не нашлось" in reply.get("error", "") and "http" not in reply.get("error", ""), "an empty search is an error in words, no address")
+    if "error" in reply:
+        check("ничего не нашлось" in reply["error"] and "http" not in reply["error"], "an empty search is an error in words, no address")
+    else:
+        check(eventually(lambda: p.music("state")[0]["result"]["state"]["active"] is False), "a slow empty search: answered at once, then the source is idle")
 
     # --- The plugin's own quick phrases (the core hands over the phrase, 2 s).
     answer, secs = p.say("включи на Sound Cloud Тбили")
@@ -298,7 +330,7 @@ def main():
     check(reply["result"]["value"]["ID"] == before["cur"]["ID"] and after["pos"] >= before["pos"], "the core's request takes the running session over (no restart)")
     time.sleep(1)
     reply, _ = p.music("play", query="Тбили")
-    check(p.music("state")[0]["result"]["state"]["pos"] < 2.5, "a second request is a new request: it starts again")
+    check(eventually(lambda: p.music("state")[0]["result"]["state"]["pos"] < 2.5), "a second request is a new request: it starts again")
     for phrase, expected in (("пауза", "Пауза."), ("продолжи", "Продолжаю."), ("дальше", "Следующий трек."), ("назад", "Предыдущий трек.")):
         answer, _ = p.say(phrase)
         check(answer == expected, f"{phrase!r} -> {answer!r}")
@@ -433,6 +465,8 @@ def main():
     check("фраза «какая погода завтра»" in log and "→ не моя" in log, "with «Подробный журнал» every phrase is in the log")
     check("ключ доступа готов за" in log, "the client_id is fetched at the start, before the first request")
     check("плейлист профиля «Palaces»" in log, "«паласес» is the profile's «Palaces», not «Palaces (The Remixes …)»")
+    check("подобрать «подбери сам» → любимое вперемешку" in log, "«подбери сам» with a profile: its likes shuffled")
+    check("подобрать «включи что-нибудь сам» → похожее" in log, "«подбери сам» with no profile: the tracks like the current one")
     check("(открыт заранее)" in log and "(заранее)" in log, "the next track was opened ahead and started from that stream")
     import re
     waits = [int(m) for m in re.findall(r"звук через (\d+) мс", log)]
@@ -464,16 +498,15 @@ def main():
     check(eventually(lambda: p.music("state")[0]["result"]["state"]["playing"], secs=40), "the newest tracks of the subscriptions play")
     p.music("stop")
     reply, secs = p.music("play", query="новинки подписок")
-    print(f"     music play «новинки подписок» -> {reply.get('result', reply).get('value', {}).get('Title')!r} in {secs:.1f} s")
-    check(reply.get("result", {}).get("state", {}).get("playing") is True, "the core's play «новинки подписок» plays them too")
+    started(p, reply, secs, "the core's play «новинки подписок»", asked="новинки подписок")
     p.music("stop")
 
     # A genre or a mood: SoundCloud's tag, not the words in titles.
     answer, _ = p.say("саундклауд включи что-нибудь спокойное")
     check(answer in ("Включаю.", "Ищу в SoundCloud: спокойное."), f"«саундклауд включи что-нибудь спокойное» -> {answer!r}")
     check(eventually(lambda: p.music("state")[0]["result"]["state"]["playing"]), "a mood plays")
-    reply, _ = p.music("play", query="техно")
-    check(reply.get("result", {}).get("state", {}).get("playing") is True, "the core's play «техно» plays the genre")
+    reply, secs = p.music("play", query="техно")
+    started(p, reply, secs, "the core's play «техно» (the genre)", asked="техно")
     p.music("stop")
     log2 = p.shutdown()
     check("сохранённая очередь:" in log2 and "продолжаю сохранённую очередь" in log2, "the new run read the kept queue and went on with it")

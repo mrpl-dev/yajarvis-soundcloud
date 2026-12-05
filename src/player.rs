@@ -474,6 +474,25 @@ impl Player {
         true
     }
 
+    /// A queue of `tracks` playing the first one, with no worker and no sound: for the tests of the other modules.
+    #[cfg(test)]
+    pub(crate) fn test_queue(&self, tracks: Vec<Track>) {
+        let queue = Queue {
+            tracks,
+            index: 0,
+            advance: 0,
+            error: None,
+            running: true,
+            retired: false,
+            radio: true,
+            filling: false,
+            repeat: false,
+            start_ms: 0,
+            taken: None,
+        };
+        *self.current.lock().unwrap() = Some(Arc::new(Session { flags: Flags::new(), queue: Mutex::new(queue) }));
+    }
+
     /// The panel's «Убрать»: takes the track `at` places after the current one off the queue; false if there is none.
     pub fn unqueue(&self, at: usize) -> bool {
         self.session().is_some_and(|s| take_upcoming(&mut s.queue.lock().unwrap(), at))

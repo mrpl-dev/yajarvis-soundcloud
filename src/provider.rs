@@ -10,7 +10,9 @@ use std::{sync::Arc, thread, time::Duration};
 use serde_json::{Value, json};
 
 use crate::{
-    Res, pick,
+    Res,
+    earcon::Earcon,
+    pick,
     player::{Player, Radio},
     sc::{self, Client, MIN_ARTIST_TRACKS, Track},
     voice,
@@ -245,9 +247,58 @@ pub fn snapshot(player: &Player) -> Value {
     })
 }
 
+/// How a failure of a request to play starts, in the words the core says.
+const FAILED: &str = "В SoundCloud не получилось";
+/// A request to play that started nothing because a newer request or a stop came while it searched: no failure.
+const SUPERSEDED: &str = "отменено: пришёл другой запрос";
+/// Tracks for the queue found after the music was stopped: added to nothing, and nothing started.
+const STOPPED: &str = "отменено: музыку остановили, пока искал";
+
 /// A failure of a request to play, in the words the core says.
 fn failed(e: &(dyn std::error::Error + 'static)) -> String {
-    format!("В SoundCloud не получилось: {}", sc::spoken(e))
+    format!("{FAILED}: {}", sc::spoken(e))
+}
+
+/// The core's calls that may search SoundCloud. YaJarvis serves its calls to a plugin one at a time and ends the
+/// plugin when one takes longer than it gives it (70 s for these), so a slow search would hold back its «стоп» and the
+/// state it asks for: when one takes longer than a moment, the call is answered with `early` and the search goes on.
+pub fn searches(op: &str) -> bool {
+    matches!(op, "play" | "play_id" | "play_playlist" | "play_liked" | "enqueue" | "propose" | "related" | "resume")
+}
+
+/// The answer to a call of `searches` whose search is still on its way: what was asked for (the core says «Включил
+/// SoundCloud: …» of its title) and the state, in which a search on its way is an active source.
+pub fn early(player: &Player, op: &str, args: &Value) -> Value {
+    let text = |key: &str| args.get(key).and_then(Value::as_str).map(str::trim).unwrap_or("").to_owned();
+    let asked = |title: &str, author: &str| json!({"ID": "", "Title": title, "Author": author, "Art": "", "Url": ""});
+    let value = match op {
+        "resume" => json!(true),
+        "related" => json!("Ищу похожее в SoundCloud."),
+        "play_id" => {
+            let title = text("title");
+            asked(if title.is_empty() { "трек" } else { &title }, &text("author"))
+        }
+        "play_liked" => asked("ваше любимое", ""),
+        "propose" => {
+            let wish = voice::wish(&text("query"));
+            asked(if wish.is_empty() { "подборку на ваш вкус" } else { &wish }, "")
+        }
+        _ => asked(&text("query"), ""),
+    };
+    json!({"value": value, "state": remote(player)})
+}
+
+/// The sound that tells of a call of `searches` failing after it was answered with `early`, when its words can no
+/// longer be said. None for a search a newer request or a stop cancelled.
+pub fn late_sound(why: &str) -> Option<Earcon> {
+    if why.starts_with("отменено") {
+        None
+    } else if why.starts_with(FAILED) {
+        Some(Earcon::Error)
+    } else {
+        // «В SoundCloud ничего не нашлось», «такого плейлиста в SoundCloud нет», «сейчас ничего не играет».
+        Some(Earcon::NotFound)
+    }
 }
 
 /// Finds and starts; the answer the core expects from a request to play.
@@ -256,8 +307,68 @@ fn play(player: &Arc<Player>, query: &str, kind: &str) -> Result<Value, String> 
     let Found { tracks, radio } = find(player.client(), query, kind).map_err(|e| failed(e.as_ref()))?;
     let first = tracks.first().cloned().ok_or("в SoundCloud ничего не нашлось")?;
     eprintln!("soundcloud: ядро: включить «{query}» → {}", first.name());
-    player.start(tracks, &ticket, radio).ok_or("отменено: пришёл другой запрос")?;
+    player.start(tracks, &ticket, radio).ok_or(SUPERSEDED)?;
     Ok(json!({"value": track_json(&first), "state": remote(player)}))
+}
+
+/// The tracks like the current one, from the first of them on; the first one.
+fn start_related(player: &Arc<Player>) -> Result<Track, String> {
+    let current = player.current_track().ok_or("сейчас ничего не играет")?;
+    // Taken before the search: a stop on its way cancels it.
+    let ticket = player.begin();
+    let like = player.client().related(&current).map_err(|e| failed(e.as_ref()))?;
+    let first = like.first().cloned().ok_or("похожих в SoundCloud не нашлось")?;
+    player.start(like, &ticket, Radio::AtEnd).ok_or(SUPERSEDED)?;
+    Ok(first)
+}
+
+/// «Включи похожее» (the plugin's quick phrase): the tracks like the current one.
+pub fn related(player: &Arc<Player>) -> Result<Value, String> {
+    let first = start_related(player)?;
+    Ok(json!({"value": format!("Включаю похожее: {}.", first.name()), "state": remote(player)}))
+}
+
+/// The core's `related`: its «дальше» («следующий», «переключи», «включи похожее», the model's «next»). The next
+/// track of the queue, which goes on by itself with tracks like the last ones; only when nothing comes next (the end of
+/// an album or a playlist), the tracks like the current one. The words «Включил «…».» let the core end the
+/// conversation, as after its own tracks. `expected`: the track the core takes for the one playing (its offer of the
+/// next one when a track has ended); when another one plays, nothing is done.
+fn next_for_core(player: &Arc<Player>, args: &Value) -> Result<Value, String> {
+    let expected = args.get("expected").and_then(Value::as_str).unwrap_or("");
+    let current = player.current_track().map(|t| format!("sc:{}", t.id));
+    if !expected.is_empty() && current.as_deref() != Some(expected) {
+        return Ok(json!({"value": "", "state": remote(player)}));
+    }
+    if let Some(next) = player.upcoming(1).into_iter().next() {
+        if player.skip(1) {
+            eprintln!("soundcloud: ядро: дальше → {}", next.name());
+            return Ok(json!({"value": format!("Включил «{}».", next.name()), "state": remote(player)}));
+        }
+    }
+    related(player)
+}
+
+/// The core's `propose`: music of the plugin's own choice («подбери сам», «что-нибудь интересное из моих
+/// рекомендаций», «что-нибудь спокойное»). What is said besides the words of the request (a genre, a mood, an
+/// artist) is played as asked; with nothing besides them the owner's likes in a random order when a profile is set,
+/// else the tracks like the current one. SoundCloud has no recommendations without a login.
+fn propose(player: &Arc<Player>, query: &str) -> Result<Value, String> {
+    let wish = voice::wish(query);
+    if !wish.is_empty() {
+        eprintln!("soundcloud: ядро: подобрать «{query}» → «{wish}»");
+        let kind = if player.client().has_profile() && voice::fresh_query(&wish) { "fresh" } else { "any" };
+        return play(player, &wish, kind);
+    }
+    if player.client().has_profile() {
+        eprintln!("soundcloud: ядро: подобрать «{query}» → любимое вперемешку");
+        return play(player, "моё любимое", "liked_shuffle");
+    }
+    if player.current_track().is_some() {
+        eprintln!("soundcloud: ядро: подобрать «{query}» → похожее");
+        let first = start_related(player)?;
+        return Ok(json!({"value": track_json(&first), "state": remote(player)}));
+    }
+    Err("без профиля SoundCloud не знает, что вам нравится: назовите жанр, исполнителя или трек".into())
 }
 
 /// Goes on with the queue kept on disk (`Player::kept`) where it was: «продолжи» after a stop, an update of the
@@ -274,7 +385,7 @@ pub fn restore(player: &Arc<Player>) -> Result<Option<Track>, String> {
     let track = tracks[index].clone();
     eprintln!("soundcloud: продолжаю сохранённую очередь: {}, {}:{:02}, трек {} из {}", track.name(), from_ms / 60_000, from_ms / 1000 % 60, index + 1, tracks.len());
     let radio = if kept.radio { Radio::AtEnd } else { Radio::Off };
-    player.start_at(tracks, &ticket, radio, index, from_ms).ok_or("отменено: пришёл другой запрос")?;
+    player.start_at(tracks, &ticket, radio, index, from_ms).ok_or(SUPERSEDED)?;
     Ok(Some(track))
 }
 
@@ -283,8 +394,8 @@ fn done(player: &Player, value: bool) -> Result<Value, String> {
     Ok(json!({"value": value, "state": remote(player)}))
 }
 
-/// One call of the core's RPC `music`: `op` and its `args`. Blocks for the network on the requests to play (the
-/// core gives them 70 s; a search takes about a second).
+/// One call of the core's RPC `music`: `op` and its `args`. Blocks for the network on the requests to play
+/// (`searches`: a search takes about a second, the caller answers a slower one with `early`).
 pub fn handle(player: &Arc<Player>, op: &str, args: &Value) -> Result<Value, String> {
     let text = |key: &str| args.get(key).and_then(Value::as_str).map(str::trim).unwrap_or("").to_owned();
     match op {
@@ -322,7 +433,7 @@ pub fn handle(player: &Arc<Player>, op: &str, args: &Value) -> Result<Value, Str
             let ticket = player.begin();
             let tracks = player.client().by_ids(&[id]).map_err(|e| failed(e.as_ref()))?;
             let first = tracks.first().cloned().ok_or("этот трек в SoundCloud не играется")?;
-            player.start(tracks, &ticket, Radio::AfterFirst).ok_or("отменено: пришёл другой запрос")?;
+            player.start(tracks, &ticket, Radio::AfterFirst).ok_or(SUPERSEDED)?;
             Ok(json!({"value": track_json(&first), "state": remote(player)}))
         }
         // «Включи мой плейлист Дорога (вперемешку)» through the core: the owner's playlist first, then a search.
@@ -339,39 +450,34 @@ pub fn handle(player: &Arc<Player>, op: &str, args: &Value) -> Result<Value, Str
                 return Ok(json!({"value": track_json(&first), "state": remote(player)}));
             }
             eprintln!("soundcloud: ядро: плейлист «{query}» → {}", first.name());
-            player.start(tracks, &ticket, Radio::Off).ok_or("отменено: пришёл другой запрос")?;
+            player.start(tracks, &ticket, Radio::Off).ok_or(SUPERSEDED)?;
             Ok(json!({"value": track_json(&first), "state": remote(player)}))
         }
         // «Включи моё любимое» through the core (the model's `play_music`, a text in the panel): the profile's likes.
         "play_liked" => {
             let kind = if args.get("shuffle").and_then(Value::as_bool) == Some(true) { "liked_shuffle" } else { "liked" };
-            if args.get("queue").and_then(Value::as_bool) == Some(true) {
-                let Found { tracks, .. } = find(player.client(), "", kind).map_err(|e| failed(e.as_ref()))?;
-                let first = tracks.first().cloned().ok_or("в лайках нечего включить")?;
-                if player.enqueue(tracks).is_some() {
-                    return Ok(json!({"value": track_json(&first), "state": remote(player)}));
-                }
+            // Nothing on: tracks for the queue are tracks to play.
+            if args.get("queue").and_then(Value::as_bool) != Some(true) || !player.busy() {
+                return play(player, "", kind);
             }
-            play(player, "", kind)
+            let Found { tracks, .. } = find(player.client(), "", kind).map_err(|e| failed(e.as_ref()))?;
+            let first = tracks.first().cloned().ok_or("в лайках нечего включить")?;
+            player.enqueue(tracks).ok_or(STOPPED)?;
+            Ok(json!({"value": track_json(&first), "state": remote(player)}))
         }
         "enqueue" => {
             let query = text("query");
+            // Nothing on: a track for the queue is a track to play.
+            if !player.busy() {
+                return play(player, &query, "any");
+            }
             let Found { tracks, .. } = find(player.client(), &query, "any").map_err(|e| failed(e.as_ref()))?;
             let first = tracks.first().cloned().ok_or("в SoundCloud ничего не нашлось")?;
-            match player.enqueue(vec![first.clone()]) {
-                Some(_) => Ok(json!({"value": track_json(&first), "state": remote(player)})),
-                // Nothing plays: a track for the queue is a track to play.
-                None => play(player, &query, "any"),
-            }
+            player.enqueue(vec![first.clone()]).ok_or(STOPPED)?;
+            Ok(json!({"value": track_json(&first), "state": remote(player)}))
         }
-        "related" => {
-            let current = player.current_track().ok_or("сейчас ничего не играет")?;
-            let like = player.client().related(&current).map_err(|e| failed(e.as_ref()))?;
-            let first = like.first().cloned().ok_or("похожих в SoundCloud не нашлось")?;
-            let ticket = player.begin();
-            player.start(like, &ticket, Radio::AtEnd).ok_or("отменено: пришёл другой запрос")?;
-            Ok(json!({"value": format!("Включаю похожее: {}.", first.name()), "state": remote(player)}))
-        }
+        "related" => next_for_core(player, args),
+        "propose" => propose(player, &text("query")),
         // YaJarvis 0.10.29: one press of the button comes twice (a pause and a resume at once) and Alice's track
         // started by the same press confuses the core; and Alice's own music, started by her player when the
         // plugin's music was resumed at her «продолжи», makes the core pause ours.
@@ -409,8 +515,8 @@ pub fn handle(player: &Arc<Player>, op: &str, args: &Value) -> Result<Value, Str
             let from = if absolute { 0.0 } else { player.position_ms() as f64 };
             done(player, player.seek((from + delta * 1000.0).max(0.0) as u64))
         }
-        // No login to SoundCloud: no likes, no library. The words «неизвестная команда» tell the core to fall back
-        // (from «propose» to «play») or to stop asking.
+        // No login to SoundCloud: no likes of its own, no library, no talk about what to play («respond»). The words
+        // «неизвестная команда» tell the core to stop asking.
         _ => Err(format!("неизвестная команда: {op}")),
     }
 }
@@ -463,7 +569,7 @@ mod tests {
     #[test]
     fn what_cannot_be_done_is_unknown_to_the_core() {
         let p = player();
-        for op in ["like", "propose", "respond", "whatever"] {
+        for op in ["like", "respond", "whatever"] {
             let err = handle(&p, op, &json!({"query": "x"})).unwrap_err();
             assert!(err.contains("неизвестная"), "{op}: {err}");
         }
@@ -472,6 +578,68 @@ mod tests {
         assert!(err.contains("не указан профиль"), "{err}");
         assert!(handle(&p, "play", &json!({"query": "  "})).is_err());
         assert!(handle(&p, "play_id", &json!({"id": "yt:abc"})).unwrap_err().contains("неизвестный трек"));
+    }
+
+    fn named(id: u64, title: &str) -> Track {
+        let mut t = Track::from_id(id);
+        t.title = title.into();
+        t
+    }
+
+    #[test]
+    fn the_cores_next_is_the_next_track_of_the_queue() {
+        let p = player();
+        p.test_queue(vec![named(1, "Раз"), named(2, "Два"), named(3, "Три")]);
+        // The track the core offers the next one after has been left already: nothing is done.
+        let out = handle(&p, "related", &json!({"expected": "sc:7"})).unwrap();
+        assert_eq!(out["value"], "");
+        // The model's «дальше»: in the words after which the core ends the conversation.
+        let out = handle(&p, "related", &json!({"expected": ""})).unwrap();
+        assert_eq!(out["value"], "Включил «Два».");
+        assert_eq!(out["state"]["active"], true);
+        let out = handle(&p, "related", &json!({"expected": "sc:1"})).unwrap();
+        assert_eq!(out["value"], "Включил «Два».", "the worker has not moved on yet in the test");
+        // Nothing plays: the tracks like the last one would be searched, and there is none.
+        let idle = player();
+        assert!(handle(&idle, "related", &json!({"expected": ""})).unwrap_err().contains("ничего не играет"));
+    }
+
+    #[test]
+    fn the_plugins_own_choice_without_a_profile_or_music_asks_what() {
+        let p = player();
+        for query in ["мои рекомендации", "подбери сам", "что-нибудь интересное из моих рекомендаций"] {
+            let err = handle(&p, "propose", &json!({"query": query})).unwrap_err();
+            assert!(err.contains("назовите жанр"), "{query}: {err}");
+            // Not an unknown operation: the core would play the words of the request as a title.
+            assert!(!err.contains("неизвест") && !err.contains("не поддержив"), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_slow_search_is_answered_with_what_was_asked() {
+        let p = player();
+        assert!(searches("play") && searches("propose") && searches("resume") && !searches("pause") && !searches("state"));
+        let search = p.begin();
+        let out = early(&p, "play", &json!({"query": "русский рэп"}));
+        assert_eq!(out["value"]["Title"], "русский рэп", "the core says «Включил SoundCloud: русский рэп.»");
+        assert_eq!(out["state"]["active"], true, "the core follows the source while it searches");
+        assert_eq!(out["state"]["status"], "Ищу в SoundCloud");
+        drop(search);
+        let out = early(&p, "play_id", &json!({"id": "sc:5", "title": "Не уходи", "author": "Тбили"}));
+        assert_eq!((out["value"]["Title"].as_str(), out["value"]["Author"].as_str()), (Some("Не уходи"), Some("Тбили")));
+        assert_eq!(early(&p, "propose", &json!({"query": "что-нибудь спокойное"}))["value"]["Title"], "спокойное");
+        assert_eq!(early(&p, "propose", &json!({"query": "подбери сам"}))["value"]["Title"], "подборку на ваш вкус");
+        assert_eq!(early(&p, "resume", &Value::Null)["value"], true);
+        assert!(early(&p, "related", &Value::Null)["value"].is_string(), "the core says a string of `related` as it is");
+    }
+
+    #[test]
+    fn a_late_failure_is_told_by_a_sound() {
+        assert_eq!(late_sound("В SoundCloud не получилось: нет связи"), Some(Earcon::Error));
+        assert_eq!(late_sound("в SoundCloud ничего не нашлось"), Some(Earcon::NotFound));
+        assert_eq!(late_sound("такого плейлиста в SoundCloud нет"), Some(Earcon::NotFound));
+        assert_eq!(late_sound(SUPERSEDED), None, "a newer request or a stop is no failure");
+        assert_eq!(late_sound(STOPPED), None);
     }
 
     #[test]

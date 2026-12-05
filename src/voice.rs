@@ -379,6 +379,28 @@ pub fn fresh_query(query: &str) -> bool {
     fresh(&words(query), FRESH).is_some()
 }
 
+/// Words of a request for music of the plugin's own choice that do not say which: «подбери сам», «что-нибудь
+/// интересное из моих рекомендаций», «на свой вкус», «что-то послушать» (`FILLER` and the verbs are left out too).
+const WISH_WORDS: &[&str] = &[
+    "подбери", "выбери", "предложи", "порекомендуй", "посоветуй", "сам", "сама", "сами", "самому", "послушать", "интересное", "интересненькое",
+    "хорошее", "рекомендации", "рекомендаций", "рекомендациях", "рекомендацию", "рекомендованное", "рекомендуемое", "моих", "моей", "моя", "вкус",
+    "усмотрение", "свое", "твое", "ваше", "твой", "ваш", "чтобы", "болтало", "фоне", "треки", "музыка", "музыки", "музычку", "soundcloud",
+];
+
+/// What a request for music of the plugin's own choice (YaJarvis's `propose`) says about it: «спокойное» of
+/// «что-нибудь спокойное», «linkin park» of «включи что-нибудь из Linkin Park»; empty for «подбери сам», «мои
+/// рекомендации», «что-то интересное». Lowercase.
+pub fn wish(query: &str) -> String {
+    let words = words(query);
+    let rest: Vec<&str> =
+        words.iter().map(String::as_str).filter(|w| !(PLAY_VERBS.contains(w) || FILLER.contains(w) || WISH_WORDS.contains(w))).collect();
+    // «Из» of «из моих рекомендаций», «на» of «на свой вкус» are left at the edges; inside they belong to the wish.
+    let edge = |w: &&str| PREPOSITIONS.contains(w) || *w == "от";
+    let start = rest.iter().position(|w| !edge(w)).unwrap_or(rest.len());
+    let end = rest.iter().rposition(|w| !edge(w)).map_or(start, |i| i + 1);
+    rest[start..end.max(start)].join(" ")
+}
+
 /// «Включи тбили» with no service name, while the plugin is the one in use.
 fn loose_play(words: &[String]) -> Option<Voice> {
     let start = words.iter().position(|w| !FILLER.contains(&w.as_str()))?;
@@ -644,6 +666,30 @@ mod tests {
 
     fn play(query: &str) -> Option<Voice> {
         Some(Voice::Play { query: query.into(), kind: "any" })
+    }
+
+    #[test]
+    fn what_a_request_for_the_plugins_own_choice_says() {
+        for nothing in [
+            "что-нибудь интересное из моих рекомендаций",
+            "Включи что-нибудь интересное из моих рекомендаций",
+            "мои рекомендации",
+            "рекомендации",
+            "подбери сам",
+            "включи на свой вкус",
+            "что-то интересное",
+            "включи что-нибудь послушать",
+            "что -нибудь на SoundCloud",
+            "включи что-нибудь, чтобы болтало на фоне",
+            "подбери мне музыку на твой вкус",
+        ] {
+            assert_eq!(wish(nothing), "", "{nothing}");
+        }
+        assert_eq!(wish("что-нибудь спокойное"), "спокойное");
+        assert_eq!(wish("Включи что-нибудь из Linkin Park"), "linkin park");
+        assert_eq!(wish("подбери музыку для сна"), "для сна");
+        assert_eq!(wish("подбери рок на русском"), "рок на русском", "a preposition inside stays");
+        assert_eq!(wish("что-нибудь из моих рекомендаций в стиле техно"), "стиле техно");
     }
 
     #[test]

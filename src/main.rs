@@ -28,9 +28,13 @@ use soundcloud_plugin::{
 };
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-/// A fast command has 2 s: the answer is given within this, and a search that is not done yet goes on in the
-/// background and starts the music when it is.
-const COMMAND_SEARCH_WAIT: Duration = Duration::from_millis(1600);
+/// A fast command has 2 s, counted by the core from when it was queued and ending the plugin when it runs out: the
+/// answer is given within this, and a search that is not done yet goes on in the background and starts the music when
+/// it is.
+const COMMAND_SEARCH_WAIT: Duration = Duration::from_millis(1100);
+/// The core's requests to play (`provider::searches`) are answered within this; a slower search goes on after the
+/// answer. The core serves the plugin's calls one at a time: meanwhile its «стоп» and the state it asks for wait.
+const CALL_WAIT: Duration = Duration::from_millis(1500);
 /// Values of the proxy setting that mean «no proxy»: the panel keeps a password field when it is left empty.
 const NO_PROXY: &[&str] = &["нет", "-", "без прокси", "direct", "none", "off"];
 /// The queue is kept in the plugin's own folder (the core starts it in `plugins/soundcloud/data`, which an update of
@@ -216,8 +220,9 @@ impl SoundCloud {
         Ok(Value::String(text))
     }
 
-    /// A call of the core's music player (`docs/PLUGINS.md` 5.6b). The requests to play search the network, so they
-    /// run on the blocking pool; the core gives them 70 s, the transport and the state 10 s.
+    /// A call of the core's music player (`docs/PLUGINS.md` 5.6b), on the blocking pool. A request to play whose
+    /// search takes longer than `CALL_WAIT` is answered with what was asked for, and the music starts when the search
+    /// is done; a search that then finds nothing, or fails, says so with a sound.
     async fn music(&self, params: Value) -> Result<Value, String> {
         let op = params["op"].as_str().unwrap_or("").to_owned();
         let args = params["args"].clone();
@@ -225,8 +230,37 @@ impl SoundCloud {
             eprintln!("soundcloud: ядро: music {op} {args}");
             self.memory.lock().unwrap().used();
         }
+        let broke = |_| "сбой плагина".to_owned();
         let player = self.player.clone();
-        tokio::task::spawn_blocking(move || provider::handle(&player, &op, &args)).await.map_err(|_| "сбой плагина".to_owned())?
+        if !provider::searches(&op) {
+            return tokio::task::spawn_blocking(move || provider::handle(&player, &op, &args)).await.map_err(broke)?;
+        }
+        let state = Arc::new(AtomicU8::new(WAITING));
+        let (job_state, job_op, job_args) = (state.clone(), op.clone(), args.clone());
+        let mut job = tokio::task::spawn_blocking(move || {
+            let result = provider::handle(&player, &job_op, &job_args);
+            if job_state.swap(DONE, Ordering::AcqRel) == ANSWERED {
+                match &result {
+                    Ok(_) => eprintln!("soundcloud: ядро: {job_op} — найдено после ответа"),
+                    Err(why) => {
+                        eprintln!("soundcloud: ядро: {job_op} после ответа не удалось: {why}");
+                        if let Some(sound) = provider::late_sound(why) {
+                            player.notify(sound);
+                        }
+                    }
+                }
+            }
+            result
+        });
+        match tokio::time::timeout(CALL_WAIT, &mut job).await {
+            Ok(result) => result.map_err(broke)?,
+            // The search may have finished in this very moment: then its own answer is given.
+            Err(_) if state.compare_exchange(WAITING, ANSWERED, Ordering::AcqRel, Ordering::Acquire).is_ok() => {
+                eprintln!("soundcloud: ядро: {op} ещё ищется, отвечаю сразу");
+                Ok(provider::early(&self.player, &op, &args))
+            }
+            Err(_) => job.await.map_err(broke)?,
+        }
     }
 
     /// The core's ducking while Jarvis talks: {v: 0.18} during a conversation, {v: 0.95} when the speaker is quiet.
@@ -337,7 +371,7 @@ fn sentence(text: &str) -> String {
 /// «Включи похожее»: the tracks like the current one, the way the core's `related` starts them. A slow answer says
 /// so and the music starts when they are found.
 async fn related(player: Arc<Player>) -> String {
-    let job = tokio::task::spawn_blocking(move || provider::handle(&player, "related", &Value::Null));
+    let job = tokio::task::spawn_blocking(move || provider::related(&player));
     match tokio::time::timeout(COMMAND_SEARCH_WAIT, job).await {
         Ok(Ok(Ok(reply))) => reply["value"].as_str().unwrap_or("Включаю похожее.").to_owned(),
         // «сейчас ничего не играет», «похожих в SoundCloud не нашлось»: said as a sentence.
