@@ -713,7 +713,10 @@ impl Player {
         match self.to_keep() {
             ToKeep::Nothing => {}
             ToKeep::Ended => {
-                if self.kept.lock().unwrap().take().is_some() {
+                // Taken off under the lock, as a write is: the once-a-second thread and a call of the core may both
+                // get here, and the one that finds nothing to take must find the file gone too.
+                let mut kept = self.kept.lock().unwrap();
+                if kept.take().is_some() {
                     let _ = std::fs::remove_file(&path);
                 }
             }
