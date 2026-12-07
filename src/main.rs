@@ -40,6 +40,8 @@ const NO_PROXY: &[&str] = &["нет", "-", "без прокси", "direct", "non
 /// The queue is kept in the plugin's own folder (the core starts it in `plugins/soundcloud/data`, which an update of
 /// the plugin leaves as it is), next to the client_id.
 const KEPT_QUEUE: &str = "queue.json";
+/// Is there while the panel's «Радио» is off, in the same folder.
+const RADIO_OFF: &str = "radio-off";
 /// A queue kept this recently (a stop, an update of the plugin) makes a bare «продолжи» the plugin's.
 const KEPT_RECENT: Duration = Duration::from_secs(10 * 60);
 
@@ -73,6 +75,7 @@ impl SoundCloud {
         let player = Player::new(client, make_sink, notify);
         // «Продолжи» goes on where the music was, also after an update of the plugin or a reboot.
         player.keep_in(PathBuf::from(KEPT_QUEUE));
+        player.radio_in(PathBuf::from(RADIO_OFF));
         // Alice hears through the music when «Джарвис» does not: her requests and the pause button reach the music.
         alice::watch(player.clone());
         let this = Self {

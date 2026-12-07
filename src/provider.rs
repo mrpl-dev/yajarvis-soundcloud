@@ -237,10 +237,13 @@ pub fn snapshot(player: &Player) -> Value {
         "dur": status.as_ref().map_or(0.0, |s| s.duration_ms as f64 / 1000.0),
         "next": next,
         "queue": left,
-        "can_next": left > 0,
+        // On the last track the radio may be bringing more: «дальше» waits for them.
+        "can_next": left > 0 || status.as_ref().is_some_and(|s| s.running && s.filling),
         "can_like": false,
         "liked": false,
         "repeat": status.as_ref().is_some_and(|s| s.repeat),
+        // The panel (YaJarvis 0.10.33) shows its «Радио» only to a source that tells it.
+        "radio": player.radio_now(),
         "cover": track.as_ref().and_then(Track::cover).unwrap_or_default(),
         "link": track.as_ref().and_then(|t| t.permalink_url.clone()).unwrap_or_default(),
         "error": if status.as_ref().is_some_and(|s| !s.running && s.error.is_some()) { "треки не открылись" } else { "" },
@@ -329,9 +332,9 @@ pub fn related(player: &Arc<Player>) -> Result<Value, String> {
 }
 
 /// The core's `related`: its «дальше» («следующий», «переключи», «включи похожее», the model's «next»). The next
-/// track of the queue, which goes on by itself with tracks like the last ones; only when nothing comes next (the end of
-/// an album or a playlist), the tracks like the current one. The words «Включил «…».» let the core end the
-/// conversation, as after its own tracks. `expected`: the track the core takes for the one playing (its offer of the
+/// track of the queue, which (with the radio on) goes on by itself with tracks like the last ones; only when nothing
+/// comes next (the end of an album, a playlist, a queue with the radio off), the tracks like the current one. The
+/// words «Включил «…».» let the core end the conversation, as after its own tracks. `expected`: the track the core takes for the one playing (its offer of the
 /// next one when a track has ended); when another one plays, nothing is done.
 fn next_for_core(player: &Arc<Player>, args: &Value) -> Result<Value, String> {
     let expected = args.get("expected").and_then(Value::as_str).unwrap_or("");
@@ -509,6 +512,13 @@ pub fn handle(player: &Arc<Player>, op: &str, args: &Value) -> Result<Value, Str
         }
         "prev" => done(player, player.skip(-1)),
         "repeat" => done(player, player.set_repeat(args.get("on").and_then(Value::as_bool).unwrap_or(true))),
+        // The panel's «Радио» (YaJarvis 0.10.33): whether a queue goes on with tracks like its last ones when it ends.
+        "radio" => {
+            let on = args.get("on").and_then(Value::as_bool).ok_or("не сказано, включить радио или выключить")?;
+            player.set_radio(on);
+            eprintln!("soundcloud: панель: радио {}", if on { "включено: после очереди похожие" } else { "выключено: после очереди тишина" });
+            done(player, on)
+        }
         "seek" => {
             let delta = args.get("delta").and_then(Value::as_f64).unwrap_or(0.0);
             let absolute = args.get("abs").and_then(Value::as_bool).unwrap_or(false);
@@ -602,6 +612,25 @@ mod tests {
         // Nothing plays: the tracks like the last one would be searched, and there is none.
         let idle = player();
         assert!(handle(&idle, "related", &json!({"expected": ""})).unwrap_err().contains("ничего не играет"));
+    }
+
+    #[test]
+    fn the_panels_radio_button() {
+        let p = player();
+        // The panel shows the button only when the snapshot has a yes or a no in `radio`.
+        assert_eq!(handle(&p, "snapshot", &Value::Null).unwrap()["value"]["radio"], true);
+        let out = handle(&p, "radio", &json!({"on": false})).unwrap();
+        assert_eq!(out["value"], false);
+        assert_eq!(handle(&p, "snapshot", &Value::Null).unwrap()["value"]["radio"], false);
+        // A queue started meanwhile shows its own; the button turns its radio on, and the radio of those to come.
+        p.test_queue(vec![named(1, "Раз"), named(2, "Два"), named(3, "Три"), named(4, "Четыре"), named(5, "Пять")]);
+        assert_eq!(handle(&p, "snapshot", &Value::Null).unwrap()["value"]["radio"], true);
+        handle(&p, "radio", &json!({"on": false})).unwrap();
+        assert_eq!(handle(&p, "snapshot", &Value::Null).unwrap()["value"]["radio"], false);
+        assert_eq!(handle(&p, "radio", &json!({"on": true})).unwrap()["state"]["active"], true);
+        assert_eq!(handle(&p, "snapshot", &Value::Null).unwrap()["value"]["radio"], true);
+        assert!(p.radio_on());
+        assert!(handle(&p, "radio", &Value::Null).unwrap_err().contains("радио"));
     }
 
     #[test]

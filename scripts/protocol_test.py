@@ -142,11 +142,18 @@ def started(p, reply, secs, what, asked=None):
 
 
 KEPT = ROOT / "dist" / "queue.json"
+RADIO_OFF = ROOT / "dist" / "radio-off"
+
+
+def radio_shown(p):
+    """What the panel's «Радио» shows: the snapshot's `radio`."""
+    return p.music("snapshot")[0]["result"]["value"].get("radio")
 
 
 def main():
-    # The queue kept by an earlier run would make «продолжи» the plugin's from the start.
+    # The queue kept by an earlier run would make «продолжи» the plugin's from the start; the radio is on by default.
     KEPT.unlink(missing_ok=True)
+    RADIO_OFF.unlink(missing_ok=True)
     p = Plugin()
     hello = p.init()
     tools = hello["result"]["tools"]
@@ -183,6 +190,20 @@ def main():
     print(f"     snapshot -> source={snap['source']} track={snap['track']['Title']!r} queue={snap['queue']} next={len(snap['next'])} dur={snap['dur']}")
     check(snap["source"] == "soundcloud" and snap["source_name"] == "SoundCloud" and snap["queue"] > 1 and snap["next"],
           "snapshot for the web player: the source, the track and what comes next")
+
+    # The panel's «Радио» (core 0.10.33): shown only to a source whose snapshot says yes or no in `radio`; the plugin
+    # keeps the owner's choice on disk.
+    check(snap.get("radio") is True, "snapshot: the radio is on (the panel shows its «Радио» lit)")
+    reply, _ = p.music("radio", on=False)
+    check(reply.get("result", {}).get("value") is False and radio_shown(p) is False and RADIO_OFF.exists(),
+          "«Радио» off: for the queue playing, and kept on disk")
+    # Another query: «тбили» again would be the quick phrase's music taken over, not a new queue.
+    reply, secs = p.music("play", query="кино")
+    started(p, reply, secs, "music play «кино» with the radio off", asked="кино")
+    check(radio_shown(p) is False, "a queue started with the radio off does not go on by itself")
+    reply, _ = p.music("radio", on=True)
+    check(reply.get("result", {}).get("value") is True and radio_shown(p) is True and not RADIO_OFF.exists(),
+          "«Радио» on again: for the queue playing too")
 
     reply, _ = p.music("pause")
     check(reply["result"]["value"] is True and reply["result"]["state"]["paused"] is True, "pause")
@@ -459,6 +480,8 @@ def main():
     check((answer or "").startswith("Продолжаю"), "a bare «продолжи» right after the stop goes on with the kept queue")
     check(eventually(lambda: (lambda s: s["playing"] and s["cur"]["ID"] == kept_id and s["pos"] >= 60)(p.music("state")[0]["result"]["state"])),
           "the same track, from where it stopped")
+    p.music("radio", on=False)
+    check(RADIO_OFF.exists(), "the radio off before a restart")
 
     log = p.shutdown()
     check("фраза «который час»" not in log, "a phrase that is not the plugin's stays out of the log by default")
@@ -478,15 +501,21 @@ def main():
     check("Алиса продолжила свою музыку вслед за нашей" in log, "Alice's music resumed by the button is put back on pause")
     check("Алиса: Pause → сделано" in log and "Джарвис передал Алисе: Resume → сделано" in log, "her pause and Jarvis's «продолжи» are in the log")
     check("продолжаю сохранённую очередь" in log, "the kept queue is in the log")
+    check("панель: радио выключено" in log and "панель: радио включено" in log, "the panel's «Радио» is in the log")
+    check("ядро: включить «кино»" in log and "«кино» уже играет" not in log, "the radio-off request started a new queue")
 
     # --- A new run of the plugin (an update, a restart of the core): the queue kept by the last one goes on.
     p = Plugin("protocol-test-2.log")
     p.init()
+    check(radio_shown(p) is False, "after a restart the radio stays off")
     answer, secs = p.say("продолжи")
     print(f"     «продолжи» after a restart -> {answer!r} in {secs:.1f} s")
     check((answer or "").startswith("Продолжаю"), "after a restart a bare «продолжи» goes on with the kept queue")
     check(eventually(lambda: (lambda s: s["playing"] and s["cur"]["ID"] == kept_id and s["pos"] >= 60)(p.music("state")[0]["result"]["state"])),
           "after a restart: the same track, from where it was")
+    check(radio_shown(p) is False, "the kept queue goes on without the radio")
+    reply, _ = p.music("radio", on=True)
+    check(radio_shown(p) is True and not RADIO_OFF.exists(), "the radio on again after the restart")
     p.music("stop")
 
     # «Новинки»: the newest tracks of the accounts an open profile follows (Skrillex follows about a hundred).
@@ -510,6 +539,7 @@ def main():
     p.music("stop")
     log2 = p.shutdown()
     check("сохранённая очередь:" in log2 and "продолжаю сохранённую очередь" in log2, "the new run read the kept queue and went on with it")
+    check("радио выключено в «Плеере» панели" in log2, "the new run read the radio turned off")
     check("новинки подписок Skrillex: подписок" in log2, "«новинки» read the accounts the profile follows")
     check("жанр или настроение «chill»" in log2 and "жанр или настроение «techno»" in log2, "«спокойное» and «техно» are played by their tags")
     check("тег «chill»: из " in log2, "the tracks of «chill» that do not fit the mood are left out")

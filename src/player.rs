@@ -15,7 +15,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -181,6 +181,8 @@ pub struct Status {
     pub total: usize,
     pub error: Option<String>,
     pub repeat: bool,
+    /// More tracks like the last ones are on their way: «дальше» on the last track waits for them.
+    pub filling: bool,
 }
 
 pub struct Player {
@@ -215,6 +217,10 @@ pub struct Player {
     keep_path: Mutex<Option<PathBuf>>,
     /// What was last written there, or read from there at the start.
     kept: Mutex<Option<Kept>>,
+    /// The panel's «Радио»: a queue goes on with tracks like its last ones when it ends. Off when the owner turned it
+    /// off; a file in `radio_path` keeps that between runs.
+    radio_on: AtomicBool,
+    radio_path: Mutex<Option<PathBuf>>,
 }
 
 /// What `Player::watch_core` saw last.
@@ -271,6 +277,8 @@ impl Player {
             core_pause_hold: Mutex::new(None),
             keep_path: Mutex::new(None),
             kept: Mutex::new(None),
+            radio_on: AtomicBool::new(true),
+            radio_path: Mutex::new(None),
         });
         // Lets the music go back up when an end of conversation was missed, and keeps the queue on disk.
         let watch = Arc::downgrade(&player);
@@ -327,6 +335,8 @@ impl Player {
         if let Some(old) = current.take() {
             retire(&old);
         }
+        // The radio off in the panel: what was found plays, and nothing like it after.
+        let radio = if self.radio_on() { radio } else { Radio::Off };
         let flags = Flags::new();
         // Until the first sound the place is where the queue goes on, not 0 (it is kept on disk meanwhile).
         flags.position_ms.store(from_ms, Ordering::Release);
@@ -381,6 +391,62 @@ impl Player {
         }
         q.repeat = on;
         true
+    }
+
+    /// Keeps the panel's «Радио» in `path` from now on (the file is there while the radio is off), and reads it.
+    pub fn radio_in(&self, path: PathBuf) {
+        let off = path.exists();
+        if off {
+            eprintln!("player: радио выключено в «Плеере» панели: после очереди тишина");
+        }
+        self.radio_on.store(!off, Ordering::Release);
+        *self.radio_path.lock().unwrap() = Some(path);
+    }
+
+    /// The radio for the queues to come: on unless the owner turned it off.
+    pub fn radio_on(&self) -> bool {
+        self.radio_on.load(Ordering::Acquire)
+    }
+
+    /// Whether the music on now goes on with tracks like its last ones when its queue ends (an album or a playlist does
+    /// not, nor a radio that has gone round); with nothing on, `radio_on`. What the panel's «Радио» shows.
+    pub fn radio_now(&self) -> bool {
+        if let Some(s) = self.session() {
+            let q = s.queue.lock().unwrap();
+            if q.running && !q.retired {
+                return q.radio;
+            }
+        }
+        self.radio_on()
+    }
+
+    /// The panel's «Радио»: on or off for the queue playing and the ones after it, kept on disk.
+    pub fn set_radio(&self, on: bool) {
+        self.radio_on.store(on, Ordering::Release);
+        if let Some(path) = self.radio_path.lock().unwrap().clone() {
+            let kept = if on {
+                std::fs::remove_file(&path).or_else(|e| if e.kind() == io::ErrorKind::NotFound { Ok(()) } else { Err(e) })
+            } else {
+                std::fs::write(&path, b"off\n")
+            };
+            if let Err(e) = kept {
+                eprintln!("player: радио не сохранено: {e}");
+            }
+        }
+        let Some(s) = self.session() else { return };
+        let mut q = s.queue.lock().unwrap();
+        if !q.running || q.retired {
+            return;
+        }
+        q.radio = on;
+        // Turned on near the end: the queue has passed the place where a radio asks for more.
+        if on && !q.filling && q.tracks.len().saturating_sub(q.index) <= REFILL_AT + 1 {
+            if let Some(last) = q.tracks.last().cloned() {
+                q.filling = true;
+                drop(q);
+                spawn_fill(&self.client, &s, last, Insert::End);
+            }
+        }
     }
 
     /// The tracks after the current one in a random order («перемешай»); false if nothing plays or nothing comes next.
@@ -549,6 +615,7 @@ impl Player {
             total: q.tracks.len(),
             error: q.error.clone(),
             repeat: q.repeat,
+            filling: q.filling,
         })
     }
 
@@ -809,6 +876,11 @@ fn spawn_fill(client: &Client, session: &Arc<Session>, seed: Track, at: Insert) 
         let found = client.related(&seed);
         let mut q = filled.queue.lock().unwrap();
         q.filling = false;
+        // The radio turned off in the panel while they were on their way.
+        if !q.radio {
+            eprintln!("player: like «{}»: радио выключено, не добавлены", seed.name());
+            return;
+        }
         match found {
             Ok(more) => {
                 let added = merge(&mut q, more, at);
@@ -1027,6 +1099,33 @@ mod tests {
 
     fn queue(tracks: Vec<Track>) -> Queue {
         Queue { tracks, index: 0, advance: 0, error: None, running: true, retired: false, radio: true, filling: false, repeat: false, start_ms: 0, taken: None }
+    }
+
+    #[test]
+    fn the_panels_radio_is_kept_and_reaches_the_queue_playing() {
+        let dir = std::env::temp_dir().join(format!("sc-radio-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("radio-off");
+        let _ = std::fs::remove_file(&path);
+        let p = player();
+        p.radio_in(path.clone());
+        assert!(p.radio_on() && p.radio_now(), "on unless the owner turned it off");
+        // A queue playing far from its end: it stops going on by itself (nothing is fetched for it).
+        p.test_queue((1..=10).map(|i| track(i, &format!("t{i}"))).collect());
+        p.set_radio(false);
+        assert!(!p.radio_on() && !p.radio_now());
+        assert!(path.exists(), "kept on disk");
+        let next_run = player();
+        next_run.radio_in(path.clone());
+        assert!(!next_run.radio_on() && !next_run.radio_now(), "the next run of the plugin reads it");
+        p.set_radio(true);
+        assert!(p.radio_now() && !path.exists());
+        // An album plays: it ends where it ends, whatever the owner's choice for the queues to come.
+        p.current.lock().unwrap().as_ref().unwrap().queue.lock().unwrap().radio = false;
+        assert!(p.radio_on() && !p.radio_now());
+        p.stop();
+        assert!(p.radio_now(), "nothing on: the owner's choice");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
