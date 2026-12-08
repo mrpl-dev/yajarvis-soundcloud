@@ -13,7 +13,7 @@ use crate::{
     Res,
     earcon::Earcon,
     pick,
-    player::{Player, Radio},
+    player::{Mover, Player, Radio},
     sc::{self, Client, MIN_ARTIST_TRACKS, Track},
     voice,
 };
@@ -502,7 +502,17 @@ pub fn handle(player: &Arc<Player>, op: &str, args: &Value) -> Result<Value, Str
             done(player, restored.is_some())
         }
         "stop" => done(player, player.stop()),
-        "next" => done(player, player.skip(1)),
+        // «Алиса, дальше»: the plugin reads her log too and may have moved already (`Player::skip_once`).
+        "next" | "prev" => {
+            let by = if op == "next" { 1 } else { -1 };
+            match player.skip_once(by, Mover::Core) {
+                Some(moved) => done(player, moved),
+                None => {
+                    eprintln!("soundcloud: ядро: {op} не выполнен: эту команду Алисы плагин уже выполнил по её журналу");
+                    done(player, true)
+                }
+            }
+        }
         // The panel's «Убрать» (and the first half of a tap on a track of its queue): `index` counts from the track
         // after the current one. Nothing at it is no failure: the panel's look may be a moment old, and after this it
         // asks to play the tapped track by its id.
@@ -510,7 +520,6 @@ pub fn handle(player: &Arc<Player>, op: &str, args: &Value) -> Result<Value, Str
             let at = args.get("index").and_then(Value::as_u64).ok_or("не сказано, какой трек убрать")?;
             done(player, player.unqueue(usize::try_from(at).unwrap_or(usize::MAX)))
         }
-        "prev" => done(player, player.skip(-1)),
         "repeat" => done(player, player.set_repeat(args.get("on").and_then(Value::as_bool).unwrap_or(true))),
         // The panel's «Радио» (YaJarvis 0.10.33): whether a queue goes on with tracks like its last ones when it ends.
         "radio" => {

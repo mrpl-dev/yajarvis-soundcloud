@@ -28,7 +28,7 @@ use std::{
 };
 
 use crate::{
-    player::Player,
+    player::{Mover, Player},
     voice::{self, Voice},
 };
 
@@ -319,8 +319,13 @@ impl Speaker for Station {
             Voice::Stop => self.0.stop(),
             Voice::Pause => self.0.pause(),
             Voice::Resume => self.0.resume(),
-            Voice::Next => self.0.skip(1),
-            Voice::Previous => self.0.skip(-1),
+            Voice::Next | Voice::Previous => {
+                let by = if *voice == Voice::Next { 1 } else { -1 };
+                self.0.skip_once(by, Mover::Alice).unwrap_or_else(|| {
+                    eprintln!("soundcloud: Алиса: {voice:?} уже выполнило ядро: оно тоже читает её журнал (YaJarvis 0.10.35+)");
+                    true
+                })
+            }
             _ => false,
         }
     }

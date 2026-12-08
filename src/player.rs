@@ -194,7 +194,10 @@ pub struct Player {
     epoch: AtomicU64,
     /// Requests that have not finished (searching or about to start).
     pending: AtomicU32,
-    /// The plugin's own volume and the ducking, per mille; new sessions start from them.
+    /// The plugin's own volume and the core's level of the music (`core_volume`), per mille.
+    own_volume: AtomicU32,
+    core_level: AtomicU32,
+    /// The two together and the ducking, per mille; new sessions start from them.
     volume: AtomicU32,
     duck: AtomicU32,
     duck_until: Mutex<Option<Instant>>,
@@ -213,6 +216,8 @@ pub struct Player {
     /// Until then a «pause» from the core is not done: Alice's player started her music because of the plugin's own
     /// «продолжи», and the core takes that for her music being asked for.
     core_pause_hold: Mutex<Option<Instant>>,
+    /// The last move along the queue from Alice's log or from the core, and when (`skip_once`).
+    moved: Mutex<Option<(i32, Mover, Instant)>>,
     /// Where the queue is kept between runs (`keep_in`); nothing is written without it (tests).
     keep_path: Mutex<Option<PathBuf>>,
     /// What was last written there, or read from there at the start.
@@ -233,6 +238,18 @@ struct CoreWatch {
 /// The core asks for the state of the music it follows about once a second: no question for this long while the
 /// music plays means it has stopped following it.
 const CORE_LOST: Duration = Duration::from_secs(10);
+
+/// Who asked to move along the queue (`Player::skip_once`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mover {
+    /// The plugin, at a player command in Alice's log («Алиса, дальше»).
+    Alice,
+    /// The core's `next` / `prev`: since YaJarvis 0.10.35 also at her player commands, read in the same log.
+    Core,
+}
+
+/// The same move from the other one within this is the same request: the core reads Alice's log as the plugin does.
+const SAME_MOVE: Duration = Duration::from_secs(3);
 
 /// A «pause» / «resume» from the core this close to a press of the button is the core's handling of that press.
 const BUTTON_WINDOW: Duration = Duration::from_secs(2);
@@ -266,6 +283,8 @@ impl Player {
             current: Mutex::new(None),
             epoch: AtomicU64::new(0),
             pending: AtomicU32::new(0),
+            own_volume: AtomicU32::new(1000),
+            core_level: AtomicU32::new(1000),
             volume: AtomicU32::new(1000),
             duck: AtomicU32::new(1000),
             duck_until: Mutex::new(None),
@@ -275,6 +294,7 @@ impl Player {
             quick: Mutex::new(None),
             button_at: Mutex::new(None),
             core_pause_hold: Mutex::new(None),
+            moved: Mutex::new(None),
             keep_path: Mutex::new(None),
             kept: Mutex::new(None),
             radio_on: AtomicBool::new(true),
@@ -530,6 +550,23 @@ impl Player {
         true
     }
 
+    /// `skip` at the request of `from`, done once: «Алиса, дальше» comes to the plugin from her log and, since YaJarvis
+    /// 0.10.35, from the core too, which reads the same log while it follows the plugin's music. The same move from the
+    /// other one within `SAME_MOVE` is that request again: `None`, nothing done. Otherwise whether anything played.
+    /// The plugin's own move counts only while the core follows the music: only then does the core ask for it too.
+    pub fn skip_once(&self, by: i32, from: Mover) -> Option<bool> {
+        let now = Instant::now();
+        let mut moved = self.moved.lock().unwrap();
+        if moved.is_some_and(|(b, who, at)| b == by && who != from && now.duration_since(at) < SAME_MOVE) {
+            // Taken: a third one is a new request.
+            *moved = None;
+            return None;
+        }
+        *moved = (from == Mover::Core || self.core_follows()).then_some((by, from, now));
+        drop(moved);
+        Some(self.skip(by))
+    }
+
     /// Moves `by` tracks along the queue (+1 next, -1 previous); false if nothing plays.
     pub fn skip(&self, by: i32) -> bool {
         let Some(s) = self.session().filter(|s| s.queue.lock().unwrap().running) else { return false };
@@ -621,7 +658,22 @@ impl Player {
 
     /// The plugin's own volume, 0..=100 percent.
     pub fn set_volume(&self, percent: u32) {
-        let per_mille = percent.min(100) * 10;
+        self.own_volume.store(percent.min(100) * 10, Ordering::Release);
+        self.apply_volume();
+    }
+
+    /// The core's level of the music, per mille (`core_volume`); whether it changed.
+    pub fn set_core_level(&self, per_mille: u32) -> bool {
+        let per_mille = per_mille.min(1000);
+        let changed = self.core_level.swap(per_mille, Ordering::AcqRel) != per_mille;
+        self.apply_volume();
+        changed
+    }
+
+    fn apply_volume(&self) {
+        let own = self.own_volume.load(Ordering::Acquire);
+        let level = self.core_level.load(Ordering::Acquire);
+        let per_mille = own * level / 1000;
         self.volume.store(per_mille, Ordering::Release);
         if let Some(s) = self.session() {
             s.flags.volume.store(per_mille, Ordering::Release);
@@ -1332,6 +1384,54 @@ mod tests {
         assert!(!p.core_follows());
         p.note_core_poll();
         assert!(p.core_follows());
+    }
+
+    #[test]
+    fn the_plugins_volume_and_the_cores_level_make_the_level_of_the_music() {
+        let p = player();
+        let volume = |p: &Player| p.volume.load(Ordering::Acquire);
+        p.test_queue(vec![track(1, "a")]);
+        assert_eq!(volume(&p), 1000);
+        assert!(p.set_core_level(500));
+        assert!(!p.set_core_level(500), "the same again");
+        assert_eq!(volume(&p), 500);
+        p.set_volume(80);
+        assert_eq!(volume(&p), 400);
+        assert_eq!(p.session().unwrap().flags.volume.load(Ordering::Acquire), 400, "the music playing follows at once");
+        p.set_core_level(1000);
+        assert_eq!(volume(&p), 800);
+        assert_eq!(p.duck.load(Ordering::Acquire), 1000, "the ducking is apart");
+    }
+
+    #[test]
+    fn alices_next_heard_by_the_plugin_and_by_the_core_moves_once() {
+        let p = player();
+        p.test_queue((1..=5).map(|i| track(i, &format!("t{i}"))).collect());
+        let moved = |p: &Player| std::mem::take(&mut p.session().unwrap().queue.lock().unwrap().advance);
+        // The core does not follow the music: it does not ask for the move, and its own «дальше» is a new one.
+        assert_eq!(p.skip_once(1, Mover::Alice), Some(true));
+        assert_eq!(moved(&p), 1);
+        assert_eq!(p.skip_once(1, Mover::Core), Some(true));
+        assert_eq!(moved(&p), 1);
+        // It follows: the plugin's move, then the core's for the same line of her log.
+        *p.moved.lock().unwrap() = None;
+        p.note_core_poll();
+        assert_eq!(p.skip_once(1, Mover::Alice), Some(true));
+        assert_eq!(p.skip_once(1, Mover::Core), None);
+        assert_eq!(moved(&p), 1);
+        // The core first, then the plugin.
+        assert_eq!(p.skip_once(-1, Mover::Core), Some(true));
+        assert_eq!(p.skip_once(-1, Mover::Alice), None);
+        assert_eq!(moved(&p), -1);
+        // A third one is a new request; so is the other way, and one from the same side.
+        assert_eq!(p.skip_once(1, Mover::Alice), Some(true));
+        assert_eq!(p.skip_once(1, Mover::Core), None);
+        assert_eq!(p.skip_once(1, Mover::Alice), Some(true));
+        assert_eq!(p.skip_once(-1, Mover::Core), Some(true));
+        assert_eq!(p.skip_once(-1, Mover::Core), Some(true));
+        // Long ago: a new request.
+        *p.moved.lock().unwrap() = Some((1, Mover::Alice, Instant::now() - SAME_MOVE));
+        assert_eq!(p.skip_once(1, Mover::Core), Some(true));
     }
 
     #[test]

@@ -3,6 +3,7 @@
 pub mod alice;
 pub mod audio;
 pub mod buffer;
+pub mod core_volume;
 pub mod counter;
 pub mod earcon;
 pub mod net;

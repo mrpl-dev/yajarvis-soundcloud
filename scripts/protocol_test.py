@@ -229,6 +229,10 @@ def main():
     reply, _ = p.call("volume", {"v": 0.18})
     check(reply.get("result", "x") is None, "volume 0.18 (the core's ducking) is accepted")
     p.call("volume", {"v": 0.95})
+    # YaJarvis 0.10.35: 0.95 × «Громкость музыки» (50 % by default) when quiet, min(0.22 × that, 0.18) while Jarvis
+    # talks. Up to 0.0.35 the plugin took 0.475 for the ducking (checked in the log at the end).
+    for v in (0.475, 0.1045, 0.475, 0.95):
+        p.call("volume", {"v": v})
     for kind in ("dialog.listening", "dialog.thinking", "dialog.speaking_start", "dialog.speaking_end", "dialog.ended"):
         p.call("event", {"type": kind, "ts": 1, "profile": "p", "engine": "classic"})
     check(True, "dialog events accepted")
@@ -240,6 +244,24 @@ def main():
     check("трек 2 из" in status, "next moved to track 2")
     p.music("prev")
     check(eventually(lambda: "трек 1 из" in status_of(p)), "prev moved back to track 1")
+    # «Алиса, дальше» while the core follows the music: the plugin moves by her log, and the core (0.10.35), reading the
+    # same log, asks for the same move a moment later. One track, not two.
+    p.music("state")
+    p.alice(
+        "[1597:1632] [2026-12-08 19:10:01.100] [sdk] [info] [alice_capability.cpp:604] onPhraseSpotted: алиса {\"version\": \"ru-RU\"}",
+        "[1597:1632] [2026-12-08 19:10:01.103] [sdk] [info] [alice_state_machine.cpp:414] onAliceStateChanged: LISTENING",
+        "[1597:1619] [2026-12-08 19:10:02.210] [info] [fast_command_classifier.cpp:97] Parsed frames=[personal_assistant.scenarios.player.next_track]",
+        "[1597:1632] [2026-12-08 19:10:02.700] [sdk] [info] [alice_state_machine.cpp:414] onAliceStateChanged: IDLE",
+    )
+    time.sleep(0.8)
+    reply, _ = p.music("next")
+    check(reply["result"]["value"] is True, "the core's next for her «дальше» is answered")
+    check(eventually(lambda: "трек 2 из" in status_of(p)), "«Алиса, дальше» moved to track 2")
+    time.sleep(2)
+    status = status_of(p)
+    check("трек 2 из" in status, f"and the core's next for the same «дальше» did not move again: {status!r}")
+    p.music("prev")
+    check(eventually(lambda: "трек 1 из" in status_of(p)), "the core's prev later is a new request")
 
     reply, _ = p.music("repeat", on=True)
     check(reply["result"]["value"] is True and reply["result"]["state"]["repeat"] is True, "repeat on")
@@ -544,6 +566,8 @@ def main():
     check("жанр или настроение «chill»" in log2 and "жанр или настроение «techno»" in log2, "«спокойное» and «техно» are played by their tags")
     check("тег «chill»: из " in log2, "the tracks of «chill» that do not fit the mood are left out")
     # The install counter runs only in the speaker's plugin folder: never from a test on the PC.
+    check("громкость музыки от ядра: 50%" in log and "громкость музыки от ядра: 100%" in log, "the core's 0.475 is the level of the music (50 %), not the ducking")
+    check("плагин уже выполнил по её журналу" in log, "the core's next for Alice's «дальше» was left undone")
     check("счётчик установок" not in log + log2 and not (ROOT / "dist" / "counter.json").exists(), "the install counter does not run on the PC")
     print(f"\n{'ALL OK' if not check.failed else str(check.failed) + ' FAILED'}; the plugin's logs: protocol-test.log, protocol-test-2.log")
     sys.exit(1 if check.failed else 0)

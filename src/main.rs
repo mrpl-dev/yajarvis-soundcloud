@@ -18,7 +18,9 @@ use std::{
 
 use jarvis_plugin_sdk::{Map, Plugin, Response, Value, process};
 use soundcloud_plugin::{
-    alice, buffer, counter,
+    alice, buffer,
+    core_volume::{self, CoreVolume},
+    counter,
     audio::{AplaySink, Flags, Sink},
     earcon::{self, Earcon},
     player::{MakeSink, Notify, Player, Ticket},
@@ -77,6 +79,8 @@ struct SoundCloud {
     verbose: AtomicBool,
     /// «Счётчик установок» (see `counter`): on unless turned off in the panel.
     counting: Arc<AtomicBool>,
+    /// What the core's `volume` numbers mean (see `core_volume`).
+    core_volume: Mutex<CoreVolume>,
 }
 
 impl SoundCloud {
@@ -102,6 +106,7 @@ impl SoundCloud {
             memory: Mutex::new(Memory::default()),
             verbose: AtomicBool::new(false),
             counting: Arc::new(AtomicBool::new(true)),
+            core_volume: Mutex::new(CoreVolume::default()),
         };
         this.apply(settings, false);
         // The core starts the plugin in its own folder: on the speaker that is `counter::SPEAKER_DIR`.
@@ -285,10 +290,15 @@ impl SoundCloud {
         }
     }
 
-    /// The core's ducking while Jarvis talks: {v: 0.18} during a conversation, {v: 0.95} when the speaker is quiet.
+    /// The core's `volume`: the level of the music («Громкость музыки», YaJarvis 0.10.35+) and the ducking while
+    /// Jarvis talks, in one number (see `core_volume`).
     fn volume(&self, params: &Value) {
-        let v = params["v"].as_f64().unwrap_or(1.0);
-        self.player.duck(v < 0.5);
+        let v = params["v"].as_f64().unwrap_or(core_volume::FULL);
+        let heard = self.core_volume.lock().unwrap().hear(v);
+        if self.player.set_core_level(heard.level) {
+            eprintln!("soundcloud: громкость музыки от ядра: {}%", (heard.level + 5) / 10);
+        }
+        self.player.duck(heard.duck);
     }
 }
 
