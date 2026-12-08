@@ -1,5 +1,6 @@
 # Tests and builds the plugin for the Station on every push; a tag vX.Y.Z also publishes the release with the
-# archive the catalog installs (jarvis-plugin-arm64.zip) and the version's part of CHANGELOG.md as its notes.
+# archive the catalog installs (jarvis-plugin-arm64.zip) and the version's part of CHANGELOG.md as its notes, and
+# adds the version's file to the install counter's release «stats».
 name: build
 
 on:
@@ -69,4 +70,21 @@ jobs:
             echo "no part for $version in CHANGELOG.md" >&2
             exit 1
           fi
+          # The install counter (src/counter.rs): the service release «stats» (a pre-release, never the latest) gets
+          # this version's file before the version is out, so that its first start finds it. A file already there is
+          # left as it is: uploading it again would reset its count.
+          mkdir -p counter
+          printf 'ok\n' > counter/new
+          printf 'ok\n' > "counter/v$version"
+          if ! gh release view stats > /dev/null 2>&1; then
+            gh release create stats counter/new --target "$GITHUB_SHA" --prerelease --latest=false \
+              --title "Счётчик установок (служебный)" \
+              --notes "Служебный релиз, не для установки. Плагин один раз на колонке скачивает отсюда файл new и один раз на каждую версию файл v<версия>: по числу их скачиваний видно, сколько колонок с плагином. Подробнее в README, раздел «Счётчик установок»."
+          fi
+          have=$(gh release view stats --json assets --jq '.assets[].name')
+          for file in new "v$version"; do
+            if ! printf '%s\n' "$have" | grep -qx "$file"; then
+              gh release upload stats "counter/$file"
+            fi
+          done
           gh release create "$GITHUB_REF_NAME" dist/jarvis-plugin-arm64.zip --title "SoundCloud $version" --notes-file notes.md --latest

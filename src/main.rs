@@ -18,7 +18,7 @@ use std::{
 
 use jarvis_plugin_sdk::{Map, Plugin, Response, Value, process};
 use soundcloud_plugin::{
-    alice, buffer,
+    alice, buffer, counter,
     audio::{AplaySink, Flags, Sink},
     earcon::{self, Earcon},
     player::{MakeSink, Notify, Player, Ticket},
@@ -45,6 +45,19 @@ const RADIO_OFF: &str = "radio-off";
 /// A queue kept this recently (a stop, an update of the plugin) makes a bare «продолжи» the plugin's.
 const KEPT_RECENT: Duration = Duration::from_secs(10 * 60);
 
+/// A yes / no setting: the panel sends a boolean, an older one or a hand-made settings file may have text.
+fn flag(value: Option<&Value>, default: bool) -> bool {
+    match value {
+        Some(Value::Bool(on)) => *on,
+        Some(Value::String(s)) => match s.trim().to_lowercase().as_str() {
+            "да" | "true" | "1" | "вкл" => true,
+            "нет" | "false" | "0" | "выкл" => false,
+            _ => default,
+        },
+        _ => default,
+    }
+}
+
 fn proxy_of(settings: &Map<String, Value>) -> String {
     let proxy = settings.get("proxy").and_then(Value::as_str).unwrap_or("").trim();
     if NO_PROXY.contains(&proxy.to_lowercase().as_str()) { String::new() } else { proxy.to_owned() }
@@ -62,6 +75,8 @@ struct SoundCloud {
     /// phrases the plugin takes. Off by default: the log is attached to bug reports, and what is said to Jarvis
     /// about other things is none of the plugin's business.
     verbose: AtomicBool,
+    /// «Счётчик установок» (see `counter`): on unless turned off in the panel.
+    counting: Arc<AtomicBool>,
 }
 
 impl SoundCloud {
@@ -86,12 +101,16 @@ impl SoundCloud {
             proxy_set: Mutex::new(!proxy.is_empty()),
             memory: Mutex::new(Memory::default()),
             verbose: AtomicBool::new(false),
+            counting: Arc::new(AtomicBool::new(true)),
         };
         this.apply(settings, false);
+        // The core starts the plugin in its own folder: on the speaker that is `counter::SPEAKER_DIR`.
+        counter::start(std::env::current_dir().ok(), VERSION, this.counting.clone());
         this
     }
 
-    /// Settings from the panel: the proxy, «оригиналы первыми», the plugin's own volume.
+    /// Settings from the panel: the proxy, «оригиналы первыми», the profile, the plugin's own volume, «подробный
+    /// журнал» and «счётчик установок».
     fn apply(&self, settings: &Map<String, Value>, proxy_too: bool) {
         if proxy_too {
             let proxy = proxy_of(settings);
@@ -107,8 +126,8 @@ impl SoundCloud {
         }
         let volume = settings.get("volume").and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))).unwrap_or(100);
         self.player.set_volume(volume.clamp(5, 100) as u32);
-        let verbose = settings.get("verbose_log").is_some_and(|v| v.as_bool().unwrap_or_else(|| v.as_str().is_some_and(|s| matches!(s.trim(), "да" | "true" | "1"))));
-        self.verbose.store(verbose, Ordering::Release);
+        self.verbose.store(flag(settings.get("verbose_log"), false), Ordering::Release);
+        self.counting.store(flag(settings.get("stats"), true), Ordering::Release);
         // The client_id and the likes are fetched now, not by the first request: after a start or new settings.
         let client = self.player.client().clone();
         if let Err(e) = std::thread::Builder::new().name("sc-warm-up".into()).spawn(move || client.warm_up()) {

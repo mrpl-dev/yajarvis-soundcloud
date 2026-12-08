@@ -543,6 +543,8 @@ def main():
     check("новинки подписок Skrillex: подписок" in log2, "«новинки» read the accounts the profile follows")
     check("жанр или настроение «chill»" in log2 and "жанр или настроение «techno»" in log2, "«спокойное» and «техно» are played by their tags")
     check("тег «chill»: из " in log2, "the tracks of «chill» that do not fit the mood are left out")
+    # The install counter runs only in the speaker's plugin folder: never from a test on the PC.
+    check("счётчик установок" not in log + log2 and not (ROOT / "dist" / "counter.json").exists(), "the install counter does not run on the PC")
     print(f"\n{'ALL OK' if not check.failed else str(check.failed) + ' FAILED'}; the plugin's logs: protocol-test.log, protocol-test-2.log")
     sys.exit(1 if check.failed else 0)
 
