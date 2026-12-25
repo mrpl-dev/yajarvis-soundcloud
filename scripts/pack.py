@@ -19,6 +19,10 @@ def fail(message: str) -> None:
 
 def main() -> None:
     manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
+    # "android-arm64": the same plugin built for Android Stations (bionic instead of musl).
+    arch = sys.argv[1] if len(sys.argv) > 1 else "arm64"
+    if arch not in ("arm64", "android-arm64"):
+        fail(f"unknown arch {arch}")
     binary = DIST / manifest["main"]
     if not binary.is_file():
         fail(f"no binary {binary}, build first")
@@ -29,6 +33,7 @@ def main() -> None:
         fail("the binary is not a 64-bit little endian aarch64 ELF")
     if manifest["arch"] != "arm64":
         fail('plugin.json must say "arch": "arm64"')
+    manifest["arch"] = arch
 
     # Manifest rules of YaJarvis (jarvis/core/src/plugins/mod.rs, Manifest::validate).
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]{1,31}", manifest["id"]):
@@ -45,9 +50,9 @@ def main() -> None:
     if "music" in manifest.get("provides", []) and manifest.get("min_core", "0") < "0.10.28":
         fail('"provides": ["music"] needs "min_core": "0.10.28"')
 
-    archive = DIST / "jarvis-plugin-arm64.zip"
+    archive = DIST / f"jarvis-plugin-{arch}.zip"
     with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as zf:
-        zf.write(MANIFEST, "plugin.json")
+        zf.writestr("plugin.json", json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
         info = zipfile.ZipInfo(manifest["main"])
         info.compress_type = zipfile.ZIP_DEFLATED
         info.external_attr = 0o755 << 16

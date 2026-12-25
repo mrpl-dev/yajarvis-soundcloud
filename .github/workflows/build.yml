@@ -88,3 +88,37 @@ jobs:
             fi
           done
           gh release create "$GITHUB_REF_NAME" dist/jarvis-plugin-arm64.zip --title "SoundCloud $version" --notes-file notes.md --latest
+
+  # A job of its own: a failed Android build does not hold back the arm64 release.
+  android:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust for Android
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add aarch64-linux-android
+
+      - name: Build for Android Stations
+        run: |
+          ndk_bin=$(echo "$ANDROID_NDK_HOME"/toolchains/llvm/prebuilt/*/bin)
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$ndk_bin/aarch64-linux-android23-clang"
+          export CC_aarch64_linux_android="$ndk_bin/aarch64-linux-android23-clang" AR_aarch64_linux_android="$ndk_bin/llvm-ar"
+          cargo build --locked --release --target aarch64-linux-android --bin soundcloud
+          mkdir -p dist
+          cp target/aarch64-linux-android/release/soundcloud dist/soundcloud
+          python3 scripts/pack.py android-arm64
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jarvis-plugin-android-arm64
+          path: dist/jarvis-plugin-android-arm64.zip
+
+      - name: Add to the release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$GITHUB_REF_NAME" dist/jarvis-plugin-android-arm64.zip --clobber

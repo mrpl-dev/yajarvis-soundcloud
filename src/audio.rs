@@ -299,21 +299,51 @@ fn run(source: Box<dyn Read + Send + Sync>, kind: Kind, open: OpenSink, flags: &
     Ok(Outcome::Finished)
 }
 
+/// S16_LE bytes of `pcm`, every `merge` samples mixed into one.
+fn encode(pcm: &[i16], merge: usize, out: &mut Vec<u8>) {
+    out.clear();
+    for frame in pcm.chunks_exact(merge) {
+        let sum: i32 = frame.iter().map(|&s| i32::from(s)).sum();
+        out.extend_from_slice(&((sum / merge as i32) as i16).to_le_bytes());
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn output(rate: u32, channels: usize) -> (Command, usize) {
+    let path = if Path::new("/usr/bin/aplay").exists() { "/usr/bin/aplay" } else { "aplay" };
+    let mut cmd = Command::new(path);
+    cmd.args(["-q", "-D", "default", "-t", "raw", "-f", "S16_LE", "-r", &rate.to_string(), "-c", &channels.to_string()]);
+    (cmd, 1)
+}
+
+/// Android Stations have neither aplay nor ALSA. The core installs `mini1-pcm` next to itself (mono S16_LE on
+/// stdin, played through AudioFlinger); the plugin's folder lies inside the core's, so it is looked for upwards.
+#[cfg(target_os = "android")]
+fn output(rate: u32, channels: usize) -> (Command, usize) {
+    let helper = std::env::current_dir()
+        .ok()
+        .and_then(|dir| dir.ancestors().map(|d| d.join("mini1-pcm")).find(|p| p.is_file()))
+        .unwrap_or_else(|| "/data/opt/jarvisd/mini1-pcm".into());
+    let mut cmd = Command::new(helper);
+    cmd.env("LD_LIBRARY_PATH", "/system/vendor/quasar/libs").arg(rate.to_string());
+    (cmd, channels.max(1))
+}
+
 /// `aplay` into ALSA's shared mixer, as Jarvis's core and its YouTube module play: raw S16_LE on its stdin.
 pub struct AplaySink {
     child: Option<Child>,
     stdin: Option<ChildStdin>,
     /// Where the process id is published for `Flags::cut_sink`.
     flags: Arc<Flags>,
+    /// How many samples of a frame are mixed into one (1: the output takes the stream as it is).
+    merge: usize,
     bytes: Vec<u8>,
 }
 
 impl AplaySink {
     pub fn open(rate: u32, channels: usize, flags: Arc<Flags>) -> io::Result<Self> {
-        let path = if Path::new("/usr/bin/aplay").exists() { "/usr/bin/aplay" } else { "aplay" };
-        let mut cmd = Command::new(path);
-        cmd.args(["-q", "-D", "default", "-t", "raw", "-f", "S16_LE", "-r", &rate.to_string(), "-c", &channels.to_string()])
-            .stdin(Stdio::piped())
+        let (mut cmd, merge) = output(rate, channels);
+        cmd.stdin(Stdio::piped())
             .stdout(Stdio::null());
         // aplay's complaints (a busy card) reach Jarvis's log only when asked for.
         cmd.stderr(if std::env::var_os("SC_DEBUG").is_some() { Stdio::inherit() } else { Stdio::null() });
@@ -334,7 +364,7 @@ impl AplaySink {
         let mut child = cmd.spawn()?;
         let stdin = child.stdin.take().ok_or_else(|| io::Error::other("no aplay input"))?;
         flags.sink_pid.store(child.id() as i32, Ordering::Release);
-        Ok(Self { child: Some(child), stdin: Some(stdin), flags, bytes: Vec::new() })
+        Ok(Self { child: Some(child), stdin: Some(stdin), flags, merge, bytes: Vec::new() })
     }
 
     /// Ends the output process: with SIGINT (what is queued is dropped) or by closing its input (it plays out).
@@ -362,10 +392,7 @@ impl AplaySink {
 
 impl Sink for AplaySink {
     fn write(&mut self, pcm: &[i16]) -> io::Result<()> {
-        self.bytes.clear();
-        for s in pcm {
-            self.bytes.extend_from_slice(&s.to_le_bytes());
-        }
+        encode(pcm, self.merge, &mut self.bytes);
         self.stdin.as_mut().ok_or_else(|| io::Error::from(io::ErrorKind::BrokenPipe))?.write_all(&self.bytes)
     }
 
@@ -462,6 +489,15 @@ impl Drop for WavSink {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frames_are_mixed_for_a_mono_output() {
+        let mut out = Vec::new();
+        encode(&[100, 300, -32768, -32768, 32767, 32767], 2, &mut out);
+        assert_eq!(out, [200i16, -32768, 32767].iter().flat_map(|s| s.to_le_bytes()).collect::<Vec<_>>());
+        encode(&[1, -2, 3], 1, &mut out);
+        assert_eq!(out, [1i16, -2, 3].iter().flat_map(|s| s.to_le_bytes()).collect::<Vec<_>>());
+    }
 
     #[test]
     fn ducking_goes_down_fast_and_up_slowly() {
